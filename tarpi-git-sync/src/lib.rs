@@ -217,6 +217,7 @@ fn run_git(
         Duration::from_secs(60)
     };
     let start = Instant::now();
+    let mut poll_ms = 1u64;
     let status = loop {
         match child.try_wait() {
             Ok(Some(status)) => break status,
@@ -233,7 +234,8 @@ fn run_git(
                         timeout.as_secs()
                     ));
                 }
-                std::thread::sleep(Duration::from_millis(10));
+                std::thread::sleep(Duration::from_millis(poll_ms));
+                poll_ms = (poll_ms * 2).min(10);
             }
             Err(e) => return Err(format!("git wait failed: {e}")),
         }
@@ -423,7 +425,11 @@ fn parse_rewrite_commit(raw: &[u8]) -> Result<RewriteCommit, String> {
     })
 }
 
-fn parse_cat_file_batch(out: &[u8], count: usize) -> Result<Vec<Vec<u8>>, String> {
+fn parse_cat_file_batch(
+    out: &[u8],
+    count: usize,
+    expected_kind: Option<&[u8]>,
+) -> Result<Vec<Option<Vec<u8>>>, String> {
     let mut pos = 0usize;
     let mut raws = Vec::with_capacity(count);
     for _ in 0..count {
@@ -436,19 +442,29 @@ fn parse_cat_file_batch(out: &[u8], count: usize) -> Result<Vec<Vec<u8>>, String
         let mut parts = header.split(|&b| b == b' ');
         let _oid = parts.next();
         let kind = parts.next().unwrap_or_default();
+        if kind == b"missing" {
+            raws.push(None);
+            pos = nl + 1;
+            continue;
+        }
+        if let Some(expected) = expected_kind {
+            if kind != expected {
+                return Err(format!(
+                    "git cat-file --batch returned unexpected object kind {}",
+                    String::from_utf8_lossy(kind)
+                ));
+            }
+        }
         let size: usize = std::str::from_utf8(parts.next().unwrap_or_default())
             .ok()
             .and_then(|s| s.parse().ok())
             .ok_or_else(|| "malformed git cat-file --batch size".to_string())?;
-        if kind != b"commit" {
-            return Err("git cat-file --batch returned a non-commit object".into());
-        }
         let start = nl + 1;
         let end = start
             .checked_add(size)
             .filter(|end| *end <= out.len())
             .ok_or_else(|| "truncated git cat-file --batch object".to_string())?;
-        raws.push(out[start..end].to_vec());
+        raws.push(Some(out[start..end].to_vec()));
         pos = end;
         if pos < out.len() && out[pos] == b'\n' {
             pos += 1;
@@ -490,6 +506,7 @@ struct GitSession {
     last_oids: HashMap<String, String>,
     last_revision: String,
     last_scope: Option<Vec<String>>,
+    last_head_json: Option<Value>,
 }
 
 impl GitSession {
@@ -526,10 +543,7 @@ impl GitSession {
         self.env.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect()
     }
 
-    fn fetch_head(&self) -> Result<Option<String>, String> {
-        let Some(oid) = self.ls_remote_head()? else {
-            return Ok(None);
-        };
+    fn fetch_tip(&self, known_oid: &str) -> Result<Option<String>, String> {
         let repo = self.repo.to_string_lossy().to_string();
         let refspec = format!("+{}:refs/tarpi/remote", self.branch_ref());
         let out = run_git(
@@ -545,6 +559,15 @@ impl GitSession {
                 redact_remote(String::from_utf8_lossy(&out.stderr).trim())
             ));
         }
+        let fetched = String::from_utf8_lossy(&run_git_ok(
+            &["--git-dir", &repo, "rev-parse", "refs/tarpi/remote"],
+            Some(&self.root),
+            None,
+            &self.env_refs(),
+        )?)
+        .trim()
+        .to_string();
+        let oid = if fetched.is_empty() { known_oid } else { fetched.as_str() };
         // Verify the object is present (the remote branch may be unborn).
         let verify = run_git(
             &["--git-dir", &repo, "cat-file", "-e", &format!("{oid}^{{commit}}")],
@@ -555,7 +578,45 @@ impl GitSession {
         if !verify.status.success() {
             return Err("fetched Git commit object is missing".into());
         }
-        Ok(Some(self.trim_history(&oid)?.unwrap_or(oid)))
+        Ok(Some(self.trim_history(oid)?.unwrap_or_else(|| oid.to_string())))
+    }
+
+    fn fetch_head(&self) -> Result<Option<String>, String> {
+        let Some(oid) = self.ls_remote_head()? else {
+            return Ok(None);
+        };
+        self.fetch_tip(&oid)
+    }
+
+    fn has_local_commit(&self, oid: &str) -> bool {
+        let repo = self.repo.to_string_lossy().to_string();
+        run_git(
+            &["--git-dir", &repo, "cat-file", "-e", &format!("{oid}^{{commit}}")],
+            Some(&self.root),
+            None,
+            &self.env_refs(),
+        )
+        .map(|o| o.status.success())
+        .unwrap_or(false)
+    }
+
+    fn cat_file_blobs(&self, oids: &[String]) -> Result<Vec<Option<Vec<u8>>>, String> {
+        if oids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let repo = self.repo.to_string_lossy().to_string();
+        let mut input = String::with_capacity(oids.iter().map(|o| o.len() + 1).sum());
+        for oid in oids {
+            input.push_str(oid);
+            input.push('\n');
+        }
+        let out = run_git_ok(
+            &["--git-dir", &repo, "cat-file", "--batch"],
+            Some(&self.root),
+            Some(input.as_bytes()),
+            &self.env_refs(),
+        )?;
+        parse_cat_file_batch(&out, oids.len(), Some(b"blob"))
     }
 
     fn rev_list(&self, tip: &str, max_count: u64) -> Result<Vec<String>, String> {
@@ -607,7 +668,10 @@ impl GitSession {
             Some(batch_in.as_bytes()),
             &self.env_refs(),
         )?;
-        let raws = parse_cat_file_batch(&batch_out, kept.len())?;
+        let raws: Vec<Vec<u8>> = parse_cat_file_batch(&batch_out, kept.len(), Some(b"commit"))?
+            .into_iter()
+            .collect::<Option<Vec<_>>>()
+            .ok_or_else(|| "git cat-file --batch returned a missing commit".to_string())?;
         let temp_ref = format!("refs/tarpi/trim-{}", std::process::id());
         let _ = run_git(
             &["--git-dir", &repo, "update-ref", "-d", &temp_ref],
@@ -701,15 +765,24 @@ impl GitSession {
     }
 
     fn head(&mut self) -> Result<Value, String> {
-        let Some(oid) = self.fetch_head()? else {
+        let Some(remote_oid) = self.ls_remote_head()? else {
             self.last_oids.clear();
             self.last_revision = String::new();
             self.last_scope = Some(Vec::new());
+            self.last_head_json = None;
+            return Ok(json!({"revision":"", "entries":[], "unreadable":[], "scope": []}));
+        };
+        if remote_oid == self.last_revision {
+            if let Some(cached) = &self.last_head_json {
+                return Ok(cached.clone());
+            }
+        }
+        let Some(oid) = self.fetch_tip(&remote_oid)? else {
             return Ok(json!({"revision":"", "entries":[], "unreadable":[], "scope": []}));
         };
         let repo = self.repo.to_string_lossy().to_string();
         let tree = run_git_ok(
-            &["--git-dir", &repo, "ls-tree", "-r", "-l", "-z", &oid],
+            &["--git-dir", &repo, "ls-tree", "-r", "-z", &oid],
             Some(&self.root),
             None,
             &self.env_refs(),
@@ -729,8 +802,8 @@ impl GitSession {
         let scope_names = items.clone().unwrap_or_default();
         let scope_set: std::collections::HashSet<String> = scope_names.iter().cloned().collect();
         let commit_ms = self.commit_time_ms(&oid);
-        let mut entries = Vec::new();
         let mut unreadable = Vec::new();
+        let mut pending: Vec<(String, String)> = Vec::new();
         self.last_oids.clear();
         for chunk in tree.split(|b| *b == 0) {
             if chunk.is_empty() {
@@ -745,7 +818,6 @@ impl GitSession {
             let mode = parts.next().unwrap_or("");
             let kind = parts.next().unwrap_or("");
             let blob_oid = parts.next().unwrap_or("");
-            let size: u64 = parts.next().and_then(|s| s.parse().ok()).unwrap_or(0);
             let rel = if let Some(prefix) = &self.config.path {
                 let Some(rest) = raw_path.strip_prefix(&format!("{prefix}/")) else {
                     continue;
@@ -771,67 +843,63 @@ impl GitSession {
                 unreadable.push(rel);
                 continue;
             }
-            let bytes = match run_git_ok(
-                &["--git-dir", &repo, "cat-file", "blob", blob_oid],
-                Some(&self.root),
-                None,
-                &self.env_refs(),
-            ) {
-                Ok(b) => b,
-                Err(_) => {
-                    unreadable.push(rel);
-                    continue;
-                }
+            pending.push((rel, blob_oid.to_string()));
+        }
+        let blob_oids: Vec<String> = pending.iter().map(|(_, oid)| oid.clone()).collect();
+        let blobs = self.cat_file_blobs(&blob_oids)?;
+        let mut entries = Vec::with_capacity(pending.len());
+        for ((rel, blob_oid), bytes) in pending.into_iter().zip(blobs) {
+            let Some(bytes) = bytes else {
+                unreadable.push(rel);
+                continue;
             };
             let hash = fnv_hex(&bytes);
-            self.last_oids.insert(rel.clone(), blob_oid.to_string());
+            self.last_oids.insert(rel.clone(), blob_oid);
             entries.push(json!({
                 "path": rel,
                 "size": bytes.len() as u64,
                 "mtime": commit_ms,
                 "hash": hash,
-                "_size_flag": size,
             }));
-        }
-        // Remove helper field and sort.
-        for e in &mut entries {
-            if let Some(obj) = e.as_object_mut() {
-                obj.remove("_size_flag");
-            }
         }
         entries.sort_by(|a, b| {
             a.get("path")
                 .and_then(|v| v.as_str())
                 .cmp(&b.get("path").and_then(|v| v.as_str()))
         });
-        self.last_revision = oid.clone();
-        self.last_scope = Some(scope_names.clone());
-        Ok(json!({
+        let value = json!({
             "revision": oid,
             "entries": entries,
             "unreadable": unreadable,
             "scope": scope_names,
-        }))
+        });
+        self.last_revision = oid;
+        self.last_scope = Some(scope_names);
+        self.last_head_json = Some(value.clone());
+        Ok(value)
     }
 
     fn fetch(&self, paths: Option<&[String]>, revision: &str) -> Result<Value, String> {
-        let repo = self.repo.to_string_lossy().to_string();
         let _ = revision;
         let list: Vec<String> = match paths {
             Some(p) => p.to_vec(),
-            None => self.last_oids.keys().cloned().collect(),
+            None => {
+                let mut keys: Vec<String> = self.last_oids.keys().cloned().collect();
+                keys.sort();
+                keys
+            }
         };
-        let mut out = Vec::new();
-        for path in list {
-            let Some(oid) = self.last_oids.get(&path) else {
+        let mut oids = Vec::with_capacity(list.len());
+        for path in &list {
+            let Some(oid) = self.last_oids.get(path) else {
                 return Err(format!("remote path `{path}` was not in the listed revision"));
             };
-            let bytes = run_git_ok(
-                &["--git-dir", &repo, "cat-file", "blob", oid],
-                Some(&self.root),
-                None,
-                &self.env_refs(),
-            )?;
+            oids.push(oid.clone());
+        }
+        let blobs = self.cat_file_blobs(&oids)?;
+        let mut out = Vec::with_capacity(list.len());
+        for (path, bytes) in list.into_iter().zip(blobs) {
+            let bytes = bytes.ok_or_else(|| format!("remote blob for `{path}` is missing"))?;
             out.push(json!({"path": path, "bytes": bytes, "mtime": 0}));
         }
         Ok(Value::Array(out))
@@ -853,8 +921,17 @@ impl GitSession {
             .join(format!("index.tarpi-{}-{}", std::process::id(), expected_revision.len()));
         let _ = std::fs::remove_file(&index);
         let index_str = index.to_string_lossy().to_string();
+        let blob_dir = self.cache_dir.join(format!(
+            "blobs-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
         let mut envs = self.env_refs();
         envs.push(("GIT_INDEX_FILE", index_str.as_str()));
+        let mut pushed_oids: Vec<(String, String)> = Vec::new();
         let full_path = |rel: &str| match &prefix {
             Some(p) => format!("{p}/{rel}"),
             None => rel.to_string(),
@@ -865,36 +942,52 @@ impl GitSession {
             } else {
                 run_git_ok(&["--git-dir", &repo, "read-tree", expected_revision], Some(&root), None, &envs)?;
             }
-            for (rel, bytes) in puts {
-                let sha = run_git_ok(
-                    &["--git-dir", &repo, "hash-object", "-w", "--stdin"],
-                    Some(&root),
-                    Some(bytes),
-                    &envs,
-                )?;
-                let oid = String::from_utf8_lossy(&sha).trim().to_string();
-                if oid.is_empty() {
-                    return Err("git hash-object returned no id".into());
+            let mut index_info = String::new();
+            if !puts.is_empty() {
+                std::fs::create_dir_all(&blob_dir)
+                    .map_err(|e| format!("create blob staging dir: {e}"))?;
+                let mut blob_paths = String::new();
+                for (i, (_, bytes)) in puts.iter().enumerate() {
+                    let path = blob_dir.join(format!("blob-{i}"));
+                    std::fs::write(&path, bytes)
+                        .map_err(|e| format!("write blob staging file: {e}"))?;
+                    blob_paths.push_str(path.to_string_lossy().as_ref());
+                    blob_paths.push('\n');
                 }
-                let full = full_path(rel);
-                let cacheinfo = format!("100644,{oid},{full}");
-                run_git_ok(
-                    &["--git-dir", &repo, "update-index", "--add", "--cacheinfo", &cacheinfo],
+                let hashed = run_git_ok(
+                    &["--git-dir", &repo, "hash-object", "-w", "--stdin-paths"],
                     Some(&root),
-                    None,
+                    Some(blob_paths.as_bytes()),
                     &envs,
                 )?;
+                let oids: Vec<String> = String::from_utf8_lossy(&hashed)
+                    .lines()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+                    .collect();
+                if oids.len() != puts.len() {
+                    return Err("git hash-object returned unexpected object count".into());
+                }
+                for ((rel, _), oid) in puts.iter().zip(oids) {
+                    pushed_oids.push((rel.clone(), oid.clone()));
+                    index_info.push_str(&format!(
+                        "100644 {oid}\t{}\n",
+                        full_path(rel)
+                    ));
+                }
             }
             if !deletes.is_empty() {
                 let zero = "0".repeat(if expected_revision.len() == 64 { 64 } else { 40 });
-                let mut input = String::new();
                 for rel in deletes {
-                    input.push_str(&format!("0 {zero}\t{}\n", full_path(rel)));
+                    index_info.push_str(&format!("0 {zero}\t{}\n", full_path(rel)));
                 }
+            }
+            if !index_info.is_empty() {
                 run_git_ok(
                     &["--git-dir", &repo, "update-index", "--index-info"],
                     Some(&root),
-                    Some(input.as_bytes()),
+                    Some(index_info.as_bytes()),
                     &envs,
                 )?;
             }
@@ -974,10 +1067,82 @@ impl GitSession {
             }))
         })();
         let _ = std::fs::remove_file(&index);
+        let _ = std::fs::remove_dir_all(&blob_dir);
         if let Ok(v) = &result {
             if v.get("outcome").and_then(|x| x.as_str()) == Some("committed") {
                 if let Some(rev) = v.get("revision").and_then(|x| x.as_str()) {
                     self.last_revision = rev.to_string();
+                    let touches_settings =
+                        puts.iter().any(|(p, _)| p == ITEM_SETTINGS_FILE)
+                            || deletes.iter().any(|p| p == ITEM_SETTINGS_FILE);
+                    if touches_settings {
+                        self.last_head_json = None;
+                    } else if let Some(cached) = self.last_head_json.clone() {
+                        if cached.get("revision").and_then(|x| x.as_str()) == Some(expected_revision) {
+                            let now_ms = std::time::SystemTime::now()
+                                .duration_since(std::time::UNIX_EPOCH)
+                                .map(|d| d.as_millis() as u64)
+                                .unwrap_or(0);
+                            let deleted: std::collections::HashSet<&str> =
+                                deletes.iter().map(String::as_str).collect();
+                            let mut entries: Vec<Value> = cached
+                                .get("entries")
+                                .and_then(|e| e.as_array())
+                                .map(|arr| {
+                                    arr.iter()
+                                        .filter(|e| {
+                                            !e.get("path")
+                                                .and_then(|p| p.as_str())
+                                                .is_some_and(|p| deleted.contains(p))
+                                        })
+                                        .cloned()
+                                        .collect()
+                                })
+                                .unwrap_or_default();
+                            for (path, bytes) in puts {
+                                entries.retain(|e| e.get("path").and_then(|p| p.as_str()) != Some(path.as_str()));
+                                entries.push(json!({
+                                    "path": path,
+                                    "size": bytes.len() as u64,
+                                    "mtime": now_ms,
+                                    "hash": fnv_hex(bytes),
+                                }));
+                            }
+                            entries.sort_by(|a, b| {
+                                a.get("path")
+                                    .and_then(|v| v.as_str())
+                                    .cmp(&b.get("path").and_then(|v| v.as_str()))
+                            });
+                            for (path, oid) in &pushed_oids {
+                                self.last_oids.insert(path.clone(), oid.clone());
+                            }
+                            for path in deletes {
+                                self.last_oids.remove(path);
+                            }
+                            let unreadable: Vec<Value> = cached
+                                .get("unreadable")
+                                .and_then(|u| u.as_array())
+                                .map(|arr| {
+                                    arr.iter()
+                                        .filter(|u| {
+                                            u.as_str().is_some_and(|p| {
+                                                !deleted.contains(p)
+                                                    && !puts.iter().any(|(pp, _)| pp == p)
+                                            })
+                                        })
+                                        .cloned()
+                                        .collect()
+                                })
+                                .unwrap_or_default();
+                            let mut updated = cached;
+                            updated["revision"] = json!(rev);
+                            updated["entries"] = Value::Array(entries);
+                            updated["unreadable"] = Value::Array(unreadable);
+                            self.last_head_json = Some(updated);
+                        } else {
+                            self.last_head_json = None;
+                        }
+                    }
                 }
             }
         }
@@ -990,12 +1155,15 @@ impl GitSession {
         puts: &[(String, Vec<u8>)],
         deletes: &[String],
     ) -> Result<Value, String> {
-        let current = self.fetch_head()?.unwrap_or_default();
+        let current = self.ls_remote_head()?.unwrap_or_default();
         if current != expected_revision {
             return Ok(json!({"outcome": "conflict", "revision": current}));
         }
         if puts.is_empty() && deletes.is_empty() {
             return Ok(json!({"outcome": "committed", "revision": current}));
+        }
+        if !expected_revision.is_empty() && !self.has_local_commit(expected_revision) {
+            let _ = self.fetch_tip(expected_revision)?;
         }
         self.build_and_push(expected_revision, puts, deletes)
     }
@@ -1185,6 +1353,7 @@ impl Plugin for GitPlugin {
                         last_oids: HashMap::new(),
                         last_revision: String::new(),
                         last_scope: None,
+                        last_head_json: None,
                     },
                 );
                 Ok(json!({
@@ -1495,6 +1664,75 @@ mod tests {
             .unwrap();
         assert!(out.status.success(), "git {:?}: {}", args, String::from_utf8_lossy(&out.stderr));
         String::from_utf8_lossy(&out.stdout).trim().to_string()
+    }
+
+    #[test]
+    #[ignore = "performance benchmark"]
+    fn many_files_benchmark() {
+        let base = unique_base("manyfiles");
+        let remote = base.join("remote.git");
+        std::fs::create_dir_all(&remote).unwrap();
+        git(&["init", "--bare", "-q"], &remote);
+        let mut p = GitPlugin::new();
+        let mut a = api();
+        let (token, _local, _data) = open_git_session(&mut p, &mut a, &base, &remote, 0);
+        p.worker(&mut a, "sync.head", json!({"session_token": token})).unwrap();
+        p.worker(&mut a, "sync.set_scope", json!({"session_token": token, "scope": ["chat"]})).unwrap();
+        let rev0 = p.worker(&mut a, "sync.head", json!({"session_token": token})).unwrap()["revision"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let n = 120usize;
+        let puts: Vec<Value> = (0..n)
+            .map(|i| json!({
+                "path": format!("characters/c{i:03}.json"),
+                "bytes": vec![b'x'; 1024],
+                "mtime": 0
+            }))
+            .collect();
+        let started = Instant::now();
+        let commit = p
+            .worker(
+                &mut a,
+                "sync.commit",
+                json!({"session_token": token, "expected_revision": rev0, "puts": puts, "deletes": []}),
+            )
+            .unwrap();
+        let commit_ms = started.elapsed().as_millis();
+        assert_eq!(commit["outcome"], "committed", "{commit}");
+        let rev1 = commit["revision"].as_str().unwrap().to_string();
+        let started = Instant::now();
+        let head = p.worker(&mut a, "sync.head", json!({"session_token": token})).unwrap();
+        let head_ms = started.elapsed().as_millis();
+        assert_eq!(head["entries"].as_array().unwrap().len(), n);
+        let paths: Vec<String> = (0..n).map(|i| format!("characters/c{i:03}.json")).collect();
+        let started = Instant::now();
+        let fetched = p
+            .worker(
+                &mut a,
+                "sync.fetch",
+                json!({"session_token": token, "revision": rev1, "paths": paths}),
+            )
+            .unwrap();
+        let fetch_ms = started.elapsed().as_millis();
+        assert_eq!(fetched.as_array().unwrap().len(), n);
+        let started = Instant::now();
+        let head2 = p.worker(&mut a, "sync.head", json!({"session_token": token})).unwrap();
+        let head2_ms = started.elapsed().as_millis();
+        assert_eq!(head2["revision"], rev1);
+        // Cold head on a fresh session (no in-memory tree cache).
+        let mut p2 = GitPlugin::new();
+        let mut a2 = api();
+        let (token2, _l2, _d2) = open_git_session(&mut p2, &mut a2, &base, &remote, 0);
+        let started = Instant::now();
+        let cold = p2.worker(&mut a2, "sync.head", json!({"session_token": token2})).unwrap();
+        let cold_head_ms = started.elapsed().as_millis();
+        assert_eq!(cold["entries"].as_array().unwrap().len(), n);
+        assert_eq!(cold["scope"], json!(["chat"]));
+        eprintln!(
+            "BENCH many_files n={n}: commit={commit_ms}ms head={head_ms}ms fetch={fetch_ms}ms unchanged_head={head2_ms}ms cold_head={cold_head_ms}ms"
+        );
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[test]
