@@ -1081,7 +1081,7 @@ impl GitPlugin {
 
 impl Plugin for GitPlugin {
     const ID: &'static str = "dev.qxb3.tarpi-git-sync";
-    const VERSION: &'static str = "0.1.0";
+    const VERSION: &'static str = "0.2.0";
 
     fn new() -> Self {
         Self {
