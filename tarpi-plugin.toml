@@ -1,0 +1,6 @@
+[plugin]
+id = "dev.qxb3.tarpi-tool-call"
+name = "Tarpi Tool Call"
+version = "0.1.0"
+abi = 1
+description = "Legacy tarpi model tools (roll_dice, random_choice, tarot_draw, search_chat, search_lorebook, character_info, get_time, ask) as plugin providers."
