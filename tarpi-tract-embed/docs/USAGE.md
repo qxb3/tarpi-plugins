@@ -1,14 +1,14 @@
 # LocalOnnx with Tract
 
 Native tarpi embedding provider plugin for `local_onnx` runtime `tract`
-(`dev.qxb3.tarpi-tract-embed`, SDK tag `plugin-sdk-v1.0.0`). Pure-Rust Tract
+(SDK tag `plugin-sdk-v1.0.0`). Pure-Rust Tract
 inference with CPU and experimental tract-wgpu GPU. It uses `tokenizers` and
 user-supplied ONNX models and never downloads models.
 
 Install with:
 
 ```sh
-tarpi plugin add https://github.com/qxb3/tarpi-tract-embed
+tarpi plugin add qxb3/tarpi-plugins   # select tarpi-tract-embed in the checklist
 ```
 
 ## Models
@@ -80,7 +80,7 @@ local to each device and are not synced.
 tarpi's base build exposes only `Api`. Saved `embeddings.yaml` connections remain
 unchanged and become available when this plugin is enabled. Without the plugin, saved
 `local_onnx` connections with runtime `tract` stay preserved and report unavailable
-with guidance naming `dev.qxb3.tarpi-tract-embed`. Disabling the plugin mid-session
+with guidance naming `qxb3/tarpi-plugins/tarpi-tract-embed`. Disabling the plugin mid-session
 removes its option and unavailable connections fail cleanly with guidance. Old release
 variants (`-tract`, `-onnx`, `-tract-onnx`) and per-variant AUR packages collapse to one
-Api-only tarpi package plus optional plugin repos.
+Api-only tarpi package plus the optional plugin collection.

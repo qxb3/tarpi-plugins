@@ -1,13 +1,13 @@
 # LocalM2v (Model2Vec `.m2v`)
 
 Native tarpi embedding provider plugin for `local_m2v` Model2Vec `.m2v` files
-(`dev.qxb3.tarpi-m2v-embed`, SDK tag `plugin-sdk-v1.0.0`). Pure Rust; user-supplied
+(SDK tag `plugin-sdk-v1.0.0`). Pure Rust; user-supplied
 models only.
 
 Install with:
 
 ```sh
-tarpi plugin add https://github.com/qxb3/tarpi-m2v-embed
+tarpi plugin add qxb3/tarpi-plugins   # select tarpi-m2v-embed in the checklist
 ```
 
 ## Model format and runtime

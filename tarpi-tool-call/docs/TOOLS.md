@@ -5,10 +5,10 @@
 connections: generic chat, OpenAI Chat, Anthropic and Gemini. Text completion and
 Cohere report an error rather than ignoring tools.
 
-Plugin id: `dev.qxb3.tarpi-tool-call`. Install with:
+Install with:
 
 ```sh
-tarpi plugin add https://github.com/qxb3/tarpi-tool-call
+tarpi plugin add qxb3/tarpi-plugins   # select tarpi-tool-call in the checklist
 ```
 
 ## Tools
@@ -61,4 +61,4 @@ get normal missing-tool errors.
 | Before (built in) | After |
 | --- | --- |
 | tools always available | install/enable `tarpi-tool-call` |
-| no plugin flag | `tarpi plugin disable dev.qxb3.tarpi-tool-call` or `--disable-plugins` for no tools |
+| no plugin flag | `tarpi plugin disable qxb3/tarpi-plugins/tarpi-tool-call` or `--disable-plugins` for no tools |

@@ -1,7 +1,7 @@
 # LocalOnnx with ONNX Runtime
 
 Native tarpi embedding provider plugin for `local_onnx` runtime `ort` (ONNX Runtime)
-(`dev.qxb3.tarpi-onnx-embed`, SDK tag `plugin-sdk-v1.0.0`). Supports user-supplied ONNX
+(SDK tag `plugin-sdk-v1.0.0`). Supports user-supplied ONNX
 model directories/files with `tokenizers`; CPU and WebGPU/CoreML where ONNX Runtime
 supports them, loading bundled `onnxruntime`/Dawn libraries from the plugin install
 directory (`lib/` assets) or system libraries, with clear errors when missing.
@@ -9,7 +9,7 @@ directory (`lib/` assets) or system libraries, with clear errors when missing.
 Install with:
 
 ```sh
-tarpi plugin add https://github.com/qxb3/tarpi-onnx-embed
+tarpi plugin add qxb3/tarpi-plugins   # select tarpi-onnx-embed in the checklist
 ```
 
 ## Models
@@ -84,7 +84,7 @@ local to each device and are not synced.
 tarpi's base build exposes only `Api`. Saved `embeddings.yaml` connections remain
 unchanged and become available when this plugin is enabled. Without the plugin, saved
 `local_onnx` connections with runtime `ort` stay preserved and report unavailable with
-guidance naming `dev.qxb3.tarpi-onnx-embed`. Disabling the plugin mid-session removes
+guidance naming `qxb3/tarpi-plugins/tarpi-onnx-embed`. Disabling the plugin mid-session removes
 its option and unavailable connections fail cleanly with guidance. Old release variants
 (`-tract`, `-onnx`, `-tract-onnx`) and per-variant AUR packages collapse to one Api-only
-tarpi package plus optional plugin repos.
+tarpi package plus the optional plugin collection.

@@ -1,7 +1,7 @@
 # tarpi-tract-embed
 
 Native tarpi embedding provider plugin: `local_onnx` runtime `tract`
-(`dev.qxb3.tarpi-tract-embed`, SDK tag `plugin-sdk-v1.0.0`). Pure-Rust Tract
+(SDK tag `plugin-sdk-v1.0.0`). Pure-Rust Tract
 inference with CPU and experimental tract-wgpu GPU; Termux Vulkan setup is handled by
 the runtime/provider configuration. Uses `tokenizers` and user-supplied ONNX models
 (`onnx/model.onnx`, `tokenizer.json`, optional config/pooling files); never downloads
@@ -10,7 +10,7 @@ models.
 ## Install
 
 ```sh
-tarpi plugin add https://github.com/qxb3/tarpi-tract-embed
+tarpi plugin add qxb3/tarpi-plugins   # select tarpi-tract-embed in the checklist
 ```
 
 Saved `embeddings.yaml` `local_onnx` connections with runtime `tract` become available;

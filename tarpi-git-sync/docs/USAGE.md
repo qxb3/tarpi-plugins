@@ -1,7 +1,7 @@
 # Git sync provider
 
 Native tarpi sync provider plugin implementing provider id `git` over the Git CLI
-(`dev.qxb3.tarpi-git-sync`, SDK tag `plugin-sdk-v1.0.0`).
+(SDK tag `plugin-sdk-v1.0.0`).
 
 Implements `sync.prepare`, `sync.open`, `sync.head`, `sync.fetch`, `sync.commit`,
 `sync.set_scope`, `sync.status`, and `sync.close`: branch/path prefix, auth modes
@@ -12,7 +12,7 @@ configs and `remote/git*` caches/workspaces.
 ## Install
 
 ```sh
-tarpi plugin add https://github.com/qxb3/tarpi-git-sync
+tarpi plugin add qxb3/tarpi-plugins   # select tarpi-git-sync in the checklist
 ```
 
 ## Configuration

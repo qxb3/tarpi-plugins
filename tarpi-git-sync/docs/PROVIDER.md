@@ -35,8 +35,8 @@ completion events.
 | `connect --use git` | requires git plugin; fails with guidance if absent |
 | `serve` / `connect --use server` | built into tarpi, works with `--disable-plugins` |
 
-Repo: https://github.com/qxb3/tarpi-git-sync  
-Plugin id: `dev.qxb3.tarpi-git-sync` (provider id `git`, release tag `v0.2.0`)
+Repo: https://github.com/qxb3/tarpi-plugins/tree/main/tarpi-git-sync  
+Provider id: `git` (version 0.2.0)
 
 Existing `.item-settings` scope names are preserved. New plugin category names
 `x.<plugin-id>.<category>` are additive; old peers ignore unknown names validly. Use
