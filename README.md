@@ -14,6 +14,11 @@ tarpi plugin add https://github.com/qxb3/tarpi-m2v-embed
 Saved `local_m2v` connections in `embeddings.yaml` become available when enabled; without
 the plugin only `Api` is offered and saved local connections report unavailable.
 
+## Documentation
+
+- [docs/USAGE.md](docs/USAGE.md): model format, runtime notes, recommended models and migration
+- [docs/TESTING.md](docs/TESTING.md): test coverage
+
 ## Build and test
 
 ```sh
