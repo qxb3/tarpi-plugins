@@ -26,6 +26,7 @@ sync:
     token_env: TARPI_GIT_TOKEN
     clean_api_keys: true
     interval_secs: 60
+    max_git_history: 500   # keep at most N recent commits; 0 disables trimming
 ```
 
 ```sh
@@ -37,6 +38,16 @@ tarpi connect --use git
 
 Without this plugin explicit Git requests fail with guidance; background Git sync skips
 with a warning while `serve`/server sync and chat continue. `tarpi serve` stays built in.
+
+`sync.git.max_git_history` caps the branch history on the remote (default `500`);
+older commits are removed with a forced lease-protected push. Set it to `0` to disable
+history trimming.
+
+## Documentation
+
+- [docs/USAGE.md](docs/USAGE.md): configuration, token/SSH auth, sync flow, conflicts and `max_git_history`
+- [docs/PROVIDER.md](docs/PROVIDER.md): worker contract and migration from built-in Git sync
+- [docs/TESTING.md](docs/TESTING.md): test coverage
 
 ## Build and test
 

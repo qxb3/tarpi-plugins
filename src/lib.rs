@@ -11,6 +11,7 @@ use std::time::{Duration, Instant};
 use tarpi_plugin::*;
 
 const ITEM_SETTINGS_FILE: &str = ".item-settings";
+const DEFAULT_MAX_GIT_HISTORY: u64 = 500;
 const CORE_ITEMS: &[&str] = &[
     "chat",
     "api",
@@ -30,6 +31,7 @@ struct GitConfig {
     token_env: Option<String>,
     clean_api_keys: bool,
     interval_secs: u64,
+    max_git_history: u64,
 }
 
 fn fnv_hex(bytes: &[u8]) -> String {
@@ -136,6 +138,10 @@ fn parse_config(v: &Value) -> Result<GitConfig, String> {
             .and_then(|x| x.as_bool())
             .unwrap_or(true),
         interval_secs: v.get("interval_secs").and_then(|x| x.as_u64()).unwrap_or(60),
+        max_git_history: v
+            .get("max_git_history")
+            .and_then(|x| x.as_u64())
+            .unwrap_or(DEFAULT_MAX_GIT_HISTORY),
     })
 }
 
@@ -156,6 +162,7 @@ fn run_git(
     stdin: Option<&[u8]>,
     envs: &[(&str, &str)],
 ) -> Result<std::process::Output, String> {
+    use std::io::Read;
     let mut cmd = Command::new("git");
     cmd.args(args)
         .stdin(if stdin.is_some() { Stdio::piped() } else { Stdio::null() })
@@ -171,37 +178,76 @@ fn run_git(
     let mut child = cmd
         .spawn()
         .map_err(|e| format!("cannot run git (is Git installed?): {e}"))?;
-    if let Some(data) = stdin {
-        if let Some(mut sin) = child.stdin.take() {
-            let _ = sin.write_all(data);
-        }
-    }
-    let timeout = if args.first().copied() == Some("fetch")
-        || args.first().copied() == Some("push")
-        || args.first().copied() == Some("ls-remote")
+    let writer = if let Some(data) = stdin {
+        child.stdin.take().map(|mut sin| {
+            let data = data.to_vec();
+            std::thread::spawn(move || {
+                let _ = sin.write_all(&data);
+            })
+        })
+    } else {
+        None
+    };
+    let stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| "git stdout pipe unavailable".to_string())?;
+    let stderr = child
+        .stderr
+        .take()
+        .ok_or_else(|| "git stderr pipe unavailable".to_string())?;
+    let out_reader = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        let mut stdout = stdout;
+        let _ = stdout.read_to_end(&mut buf);
+        buf
+    });
+    let err_reader = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        let mut stderr = stderr;
+        let _ = stderr.read_to_end(&mut buf);
+        buf
+    });
+    let timeout = if args
+        .iter()
+        .any(|a| matches!(*a, "fetch" | "push" | "ls-remote"))
     {
         Duration::from_secs(30)
     } else {
         Duration::from_secs(60)
     };
     let start = Instant::now();
-    loop {
+    let status = loop {
         match child.try_wait() {
-            Ok(Some(_)) => break,
+            Ok(Some(status)) => break status,
             Ok(None) => {
                 if start.elapsed() > timeout {
                     let _ = child.kill();
                     let _ = child.wait();
-                    return Err(format!("git {} timed out after {}s", args.join(" "), timeout.as_secs()));
+                    // Reader/writer threads own the pipe ends and exit when
+                    // the killed process closes them; do not block the caller
+                    // on a descendant that might still hold them open.
+                    return Err(format!(
+                        "git {} timed out after {}s",
+                        args.join(" "),
+                        timeout.as_secs()
+                    ));
                 }
                 std::thread::sleep(Duration::from_millis(10));
             }
             Err(e) => return Err(format!("git wait failed: {e}")),
         }
+    };
+    let stdout = out_reader.join().unwrap_or_default();
+    let stderr = err_reader.join().unwrap_or_default();
+    if let Some(writer) = writer {
+        let _ = writer.join();
     }
-    child
-        .wait_with_output()
-        .map_err(|e| format!("git output: {e}"))
+    Ok(std::process::Output {
+        status,
+        stdout,
+        stderr,
+    })
 }
 
 fn run_git_ok(
@@ -343,13 +389,104 @@ fn ls_remote_head_raw(
     Ok(None)
 }
 
+struct RewriteCommit {
+    tree: Vec<u8>,
+    author: Vec<u8>,
+    committer: Vec<u8>,
+    message: Vec<u8>,
+}
+
+fn parse_rewrite_commit(raw: &[u8]) -> Result<RewriteCommit, String> {
+    let split = raw
+        .windows(2)
+        .position(|w| w == b"\n\n")
+        .ok_or_else(|| "malformed Git commit object".to_string())?;
+    let header = &raw[..split];
+    let message = &raw[split + 2..];
+    let mut tree = None;
+    let mut author = None;
+    let mut committer = None;
+    for line in header.split(|&b| b == b'\n') {
+        if let Some(v) = line.strip_prefix(b"tree ") {
+            tree = Some(v.to_vec());
+        } else if let Some(v) = line.strip_prefix(b"author ") {
+            author = Some(v.to_vec());
+        } else if let Some(v) = line.strip_prefix(b"committer ") {
+            committer = Some(v.to_vec());
+        }
+    }
+    Ok(RewriteCommit {
+        tree: tree.ok_or_else(|| "Git commit has no tree".to_string())?,
+        author: author.ok_or_else(|| "Git commit has no author".to_string())?,
+        committer: committer.ok_or_else(|| "Git commit has no committer".to_string())?,
+        message: message.to_vec(),
+    })
+}
+
+fn parse_cat_file_batch(out: &[u8], count: usize) -> Result<Vec<Vec<u8>>, String> {
+    let mut pos = 0usize;
+    let mut raws = Vec::with_capacity(count);
+    for _ in 0..count {
+        let rel_nl = out[pos..]
+            .iter()
+            .position(|&b| b == b'\n')
+            .ok_or_else(|| "malformed git cat-file --batch output".to_string())?;
+        let nl = pos + rel_nl;
+        let header = &out[pos..nl];
+        let mut parts = header.split(|&b| b == b' ');
+        let _oid = parts.next();
+        let kind = parts.next().unwrap_or_default();
+        let size: usize = std::str::from_utf8(parts.next().unwrap_or_default())
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .ok_or_else(|| "malformed git cat-file --batch size".to_string())?;
+        if kind != b"commit" {
+            return Err("git cat-file --batch returned a non-commit object".into());
+        }
+        let start = nl + 1;
+        let end = start
+            .checked_add(size)
+            .filter(|end| *end <= out.len())
+            .ok_or_else(|| "truncated git cat-file --batch object".to_string())?;
+        raws.push(out[start..end].to_vec());
+        pos = end;
+        if pos < out.len() && out[pos] == b'\n' {
+            pos += 1;
+        }
+    }
+    Ok(raws)
+}
+
+fn fast_import_stream(raws: &[Vec<u8>], temp_ref: &str) -> Result<Vec<u8>, String> {
+    let mut stream = Vec::new();
+    for raw in raws {
+        let c = parse_rewrite_commit(raw)?;
+        stream.extend_from_slice(b"commit ");
+        stream.extend_from_slice(temp_ref.as_bytes());
+        stream.push(b'\n');
+        stream.extend_from_slice(b"author ");
+        stream.extend_from_slice(&c.author);
+        stream.push(b'\n');
+        stream.extend_from_slice(b"committer ");
+        stream.extend_from_slice(&c.committer);
+        stream.push(b'\n');
+        stream.extend_from_slice(format!("data {}\n", c.message.len()).as_bytes());
+        stream.extend_from_slice(&c.message);
+        stream.push(b'\n');
+        stream.extend_from_slice(b"M 040000 ");
+        stream.extend_from_slice(&c.tree);
+        stream.extend_from_slice(b" \"\"\n");
+    }
+    Ok(stream)
+}
+
 struct GitSession {
     config: GitConfig,
     root: PathBuf,
     cache_dir: PathBuf,
     repo: PathBuf,
     env: Vec<(String, String)>,
-    askpass: Option<PathBuf>,
+    _askpass: Option<PathBuf>,
     last_oids: HashMap<String, String>,
     last_revision: String,
     last_scope: Option<Vec<String>>,
@@ -418,7 +555,135 @@ impl GitSession {
         if !verify.status.success() {
             return Err("fetched Git commit object is missing".into());
         }
-        Ok(Some(oid))
+        Ok(Some(self.trim_history(&oid)?.unwrap_or(oid)))
+    }
+
+    fn rev_list(&self, tip: &str, max_count: u64) -> Result<Vec<String>, String> {
+        let repo = self.repo.to_string_lossy().to_string();
+        let out = run_git_ok(
+            &[
+                "--git-dir",
+                &repo,
+                "rev-list",
+                &format!("--max-count={max_count}"),
+                tip,
+            ],
+            Some(&self.root),
+            None,
+            &self.env_refs(),
+        )?;
+        Ok(String::from_utf8_lossy(&out)
+            .lines()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .collect())
+    }
+
+    /// Cap the remote branch at `max_git_history` commits by rewriting the
+    /// kept chain in one fast-import batch and force-pushing it with a lease
+    /// against `tip`.
+    fn trim_history(&self, tip: &str) -> Result<Option<String>, String> {
+        let limit = self.config.max_git_history;
+        if limit == 0 {
+            return Ok(None);
+        }
+        let probe = limit.saturating_add(1);
+        let commits = self.rev_list(tip, probe)?;
+        if (commits.len() as u64) <= limit {
+            return Ok(None);
+        }
+        let keep = limit.min(usize::MAX as u64) as usize;
+        let kept: Vec<String> = commits[..keep].iter().rev().cloned().collect();
+        let repo = self.repo.to_string_lossy().to_string();
+        let mut batch_in = String::new();
+        for oid in &kept {
+            batch_in.push_str(oid);
+            batch_in.push('\n');
+        }
+        let batch_out = run_git_ok(
+            &["--git-dir", &repo, "cat-file", "--batch"],
+            Some(&self.root),
+            Some(batch_in.as_bytes()),
+            &self.env_refs(),
+        )?;
+        let raws = parse_cat_file_batch(&batch_out, kept.len())?;
+        let temp_ref = format!("refs/tarpi/trim-{}", std::process::id());
+        let _ = run_git(
+            &["--git-dir", &repo, "update-ref", "-d", &temp_ref],
+            Some(&self.root),
+            None,
+            &self.env_refs(),
+        );
+        let stream = fast_import_stream(&raws, &temp_ref)?;
+        run_git_ok(
+            &["--git-dir", &repo, "fast-import", "--quiet"],
+            Some(&self.root),
+            Some(&stream),
+            &self.env_refs(),
+        )?;
+        let out = run_git_ok(
+            &["--git-dir", &repo, "rev-parse", &temp_ref],
+            Some(&self.root),
+            None,
+            &self.env_refs(),
+        )?;
+        let new_tip = String::from_utf8_lossy(&out).trim().to_string();
+        let _ = run_git(
+            &["--git-dir", &repo, "update-ref", "-d", &temp_ref],
+            Some(&self.root),
+            None,
+            &self.env_refs(),
+        );
+        if new_tip.is_empty() {
+            return Err("fast-import returned no trimmed commit".into());
+        }
+        let lease = format!(
+            "--force-with-lease=refs/heads/{}:{}",
+            self.config.branch, tip
+        );
+        let refspec = format!("{}:refs/heads/{}", new_tip, self.config.branch);
+        let out = run_git(
+            &[
+                "--git-dir",
+                &repo,
+                "push",
+                "--quiet",
+                "--no-verify",
+                &lease,
+                &self.config.remote,
+                &refspec,
+            ],
+            Some(&self.root),
+            None,
+            &self.env_refs(),
+        )?;
+        if !out.status.success() {
+            let text = format!(
+                "{}\n{}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            );
+            return Err(format!(
+                "git history trim push to {} failed: {}",
+                redact_remote(&self.config.remote),
+                redact_remote(text.trim())
+            ));
+        }
+        run_git_ok(
+            &["--git-dir", &repo, "update-ref", "refs/tarpi/remote", &new_tip],
+            Some(&self.root),
+            None,
+            &self.env_refs(),
+        )?;
+        // Drop rewritten-away objects from the local bare cache.
+        let _ = run_git(
+            &["--git-dir", &repo, "gc", "--prune=now", "--quiet"],
+            Some(&self.root),
+            None,
+            &self.env_refs(),
+        );
+        Ok(Some(new_tip))
     }
 
     fn commit_time_ms(&self, oid: &str) -> u64 {
@@ -682,7 +947,16 @@ impl GitSession {
                 &envs,
             )?;
             if out.status.success() {
-                return Ok(json!({"outcome": "committed", "revision": commit}));
+                run_git_ok(
+                    &["--git-dir", &repo, "update-ref", "refs/tarpi/remote", &commit],
+                    Some(&root),
+                    None,
+                    &envs,
+                )?;
+                let revision = self
+                    .trim_history(&commit)?
+                    .unwrap_or_else(|| commit.clone());
+                return Ok(json!({"outcome": "committed", "revision": revision}));
             }
             let text = format!(
                 "{}\n{}",
@@ -775,9 +1049,11 @@ impl GitPlugin {
             }
             "token" => {
                 let var = cfg.token_env.clone().unwrap_or_else(|| "TARPI_GIT_TOKEN".into());
-                let token = std::env::var(&var).map_err(|_| {
-                    format!("sync.git.auth: token environment variable `{var}` is not set")
-                })?;
+                if std::env::var(&var).is_err() {
+                    return Err(format!(
+                        "sync.git.auth: token environment variable `{var}` is not set"
+                    ));
+                }
                 std::fs::create_dir_all(cache_dir).ok();
                 let script = cache_dir.join("askpass.sh");
                 let body = format!("#!/bin/sh\nprintf '%s\\n' \"${var}\"\n");
@@ -835,14 +1111,15 @@ impl Plugin for GitPlugin {
                     "auth": {"type": "string", "enum": ["auto", "ssh", "token", "helper"]},
                     "token_env": {"type": "string"},
                     "clean_api_keys": {"type": "boolean"},
-                    "interval_secs": {"type": "integer"}
+                    "interval_secs": {"type": "integer"},
+                    "max_git_history": {"type": "integer", "minimum": 0, "default": DEFAULT_MAX_GIT_HISTORY}
                 }
             }),
         }));
         Ok(())
     }
 
-    fn worker(&mut self, api: &mut Api, op: &str, input: Value) -> PluginResult<Value> {
+    fn worker(&mut self, _api: &mut Api, op: &str, input: Value) -> PluginResult<Value> {
         match op {
             "sync.prepare" => {
                 let config = input.get("config").cloned().unwrap_or(json!({}));
@@ -904,7 +1181,7 @@ impl Plugin for GitPlugin {
                         cache_dir: cache_dir.clone(),
                         repo,
                         env: env_vec,
-                        askpass,
+                        _askpass: askpass,
                         last_oids: HashMap::new(),
                         last_revision: String::new(),
                         last_scope: None,
@@ -1125,6 +1402,9 @@ mod tests {
         let cfg = parse_config(&json!({"remote": "file:///tmp/repo"})).unwrap();
         assert_eq!(cfg.branch, "main");
         assert!(cfg.clean_api_keys);
+        assert_eq!(cfg.max_git_history, DEFAULT_MAX_GIT_HISTORY);
+        assert_eq!(parse_config(&json!({"remote": "x", "max_git_history": 0})).unwrap().max_git_history, 0);
+        assert_eq!(parse_config(&json!({"remote": "x", "max_git_history": 42})).unwrap().max_git_history, 42);
         assert!(parse_config(&json!({})).is_err());
         assert!(parse_config(&json!({"remote": "x", "branch": "bad branch"})).is_err());
         assert!(parse_config(&json!({"remote": "https://u:p@example.com/r.git"})).is_err());
@@ -1134,5 +1414,206 @@ mod tests {
         assert!(valid_path("api.yaml"));
         assert!(!valid_path("../x"));
         assert_eq!(fnv_hex(b""), "cbf29ce484222325");
+    }
+
+    fn unique_base(tag: &str) -> PathBuf {
+        std::env::temp_dir().join(format!(
+            "tarpi-git-{tag}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ))
+    }
+
+    fn open_git_session(
+        p: &mut GitPlugin,
+        a: &mut Api,
+        base: &Path,
+        remote: &Path,
+        max_git_history: u64,
+    ) -> (String, std::path::PathBuf, std::path::PathBuf) {
+        let local = base.join("local");
+        let data = base.join("data");
+        std::fs::create_dir_all(&local).unwrap();
+        std::fs::create_dir_all(&data).unwrap();
+        let cfg = json!({
+            "remote": format!("file://{}", remote.display()),
+            "branch": "main",
+            "auth": "auto",
+            "max_git_history": max_git_history
+        });
+        let paths = json!({"local": local, "data_root": data});
+        let prep = p
+            .worker(
+                a,
+                "sync.prepare",
+                json!({"config": cfg, "paths": paths, "purpose": "sync"}),
+            )
+            .unwrap();
+        let open = p
+            .worker(
+                a,
+                "sync.open",
+                json!({"config": cfg, "paths": {"local": local, "data_root": data, "workspace": base.join("ws")}, "workspace_key": prep["workspace_key"]}),
+            )
+            .unwrap();
+        (open["session_token"].as_str().unwrap().to_string(), local, data)
+    }
+
+    fn commit_file(
+        p: &mut GitPlugin,
+        a: &mut Api,
+        token: &str,
+        expected: &str,
+        path: &str,
+        bytes: Vec<u8>,
+    ) -> String {
+        let res = p
+            .worker(
+                a,
+                "sync.commit",
+                json!({
+                    "session_token": token,
+                    "expected_revision": expected,
+                    "puts": [{"path": path, "bytes": bytes, "mtime": 0}],
+                    "deletes": []
+                }),
+            )
+            .unwrap_or_else(|e| panic!("sync.commit {path}: {e}"));
+        assert_eq!(res["outcome"], "committed", "{res}");
+        res["revision"].as_str().unwrap().to_string()
+    }
+
+    fn git_stdout(remote: &Path, args: &[&str]) -> String {
+        let out = Command::new("git")
+            .arg("--git-dir")
+            .arg(remote)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "git {:?}: {}", args, String::from_utf8_lossy(&out.stderr));
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    }
+
+    #[test]
+    fn large_blob_head_and_fetch_do_not_deadlock() {
+        let base = unique_base("largeblob");
+        let remote = base.join("remote.git");
+        std::fs::create_dir_all(&remote).unwrap();
+        git(&["init", "--bare", "-q"], &remote);
+        let mut p = GitPlugin::new();
+        let mut a = api();
+        let (token, _local, _data) = open_git_session(&mut p, &mut a, &base, &remote, 0);
+        p.worker(&mut a, "sync.head", json!({"session_token": token}))
+            .unwrap();
+        p.worker(&mut a, "sync.set_scope", json!({"session_token": token, "scope": ["chat"]}))
+            .unwrap();
+        let head = p
+            .worker(&mut a, "sync.head", json!({"session_token": token}))
+            .unwrap();
+        let mut rev = head["revision"].as_str().unwrap().to_string();
+        let blob: Vec<u8> = (0..200_000).map(|i| (i % 251) as u8).collect();
+        let started = Instant::now();
+        rev = commit_file(&mut p, &mut a, &token, &rev, "characters/big.png", blob.clone());
+        let head = p
+            .worker(&mut a, "sync.head", json!({"session_token": token}))
+            .unwrap();
+        assert_eq!(head["revision"], rev);
+        let fetched = p
+            .worker(
+                &mut a,
+                "sync.fetch",
+                json!({"session_token": token, "revision": rev, "paths": ["characters/big.png"]}),
+            )
+            .unwrap();
+        let bytes: Vec<u8> = fetched[0]["bytes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_u64().unwrap() as u8)
+            .collect();
+        assert_eq!(bytes, blob);
+        assert!(
+            started.elapsed() < Duration::from_secs(10),
+            "large blob round took {:?}",
+            started.elapsed()
+        );
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn max_git_history_trims_remote_and_zero_disables() {
+        let base = unique_base("history");
+        let remote = base.join("remote.git");
+        std::fs::create_dir_all(&remote).unwrap();
+        git(&["init", "--bare", "-q"], &remote);
+        let mut p = GitPlugin::new();
+        let mut a = api();
+        let (token, _local, _data) = open_git_session(&mut p, &mut a, &base, &remote, 3);
+        p.worker(&mut a, "sync.head", json!({"session_token": token}))
+            .unwrap();
+        p.worker(&mut a, "sync.set_scope", json!({"session_token": token, "scope": ["api"]}))
+            .unwrap();
+        let mut rev = p
+            .worker(&mut a, "sync.head", json!({"session_token": token}))
+            .unwrap()["revision"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        for i in 0..5 {
+            rev = commit_file(
+                &mut p,
+                &mut a,
+                &token,
+                &rev,
+                "api.yaml",
+                format!("version: {i}\n").into_bytes(),
+            );
+        }
+        let count = git_stdout(&remote, &["rev-list", "--count", "refs/heads/main"]);
+        assert_eq!(count, "3", "history capped at max_git_history");
+        let content = git_stdout(&remote, &["show", "refs/heads/main:api.yaml"]);
+        assert_eq!(content, "version: 4");
+        let settings = git_stdout(&remote, &["show", "refs/heads/main:.item-settings"]);
+        assert_eq!(settings, "api");
+
+        // An existing over-limit history is trimmed on head as well.
+        let base2 = unique_base("history-head");
+        let remote2 = base2.join("remote.git");
+        std::fs::create_dir_all(&remote2).unwrap();
+        git(&["init", "--bare", "-q"], &remote2);
+        let mut p2 = GitPlugin::new();
+        let mut a2 = api();
+        let (token2, _l2, _d2) = open_git_session(&mut p2, &mut a2, &base2, &remote2, 0);
+        let mut rev2 = p2
+            .worker(&mut a2, "sync.head", json!({"session_token": token2}))
+            .unwrap()["revision"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        for i in 0..4 {
+            rev2 = commit_file(
+                &mut p2,
+                &mut a2,
+                &token2,
+                &rev2,
+                "api.yaml",
+                format!("old: {i}\n").into_bytes(),
+            );
+        }
+        assert_eq!(git_stdout(&remote2, &["rev-list", "--count", "refs/heads/main"]), "4");
+        let mut p3 = GitPlugin::new();
+        let mut a3 = api();
+        let (token3, _l3, _d3) = open_git_session(&mut p3, &mut a3, &base2, &remote2, 2);
+        let head = p3
+            .worker(&mut a3, "sync.head", json!({"session_token": token3}))
+            .unwrap();
+        assert_eq!(git_stdout(&remote2, &["rev-list", "--count", "refs/heads/main"]), "2");
+        assert_eq!(git_stdout(&remote2, &["show", "refs/heads/main:api.yaml"]), "old: 3");
+        assert!(!head["revision"].as_str().unwrap().is_empty());
+        let _ = std::fs::remove_dir_all(&base);
+        let _ = std::fs::remove_dir_all(&base2);
     }
 }
