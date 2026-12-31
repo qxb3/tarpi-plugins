@@ -18,11 +18,14 @@ tarpi plugin list
 Without this plugin (or with `--disable-plugins`) tarpi offers no model tools.
 Disable with `tarpi plugin disable dev.qxb3.tarpi-tool-call`.
 
+## Documentation
+
+- [docs/TOOLS.md](docs/TOOLS.md): tool behavior, configuration and legacy migration
+- [docs/TESTING.md](docs/TESTING.md): test coverage and host integration test
+
 ## Build and test
 
 ```sh
 cargo test
 cargo build --release
 ```
-
-See `tarpi`'s `docs/plugins/` (TOOLS/MIGRATIONS/COOKBOOK) for the tool contract.
