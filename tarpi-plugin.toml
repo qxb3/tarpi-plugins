@@ -1,0 +1,10 @@
+[group]
+name = "tarpi plugins"
+description = "Official tarpi plugin collection."
+paths = [
+    "tarpi-tool-call",
+    "tarpi-git-sync",
+    "tarpi-tract-embed",
+    "tarpi-onnx-embed",
+    "tarpi-m2v-embed",
+]
