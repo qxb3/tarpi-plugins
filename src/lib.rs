@@ -203,6 +203,27 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "requires a GPU/WebGPU driver"]
+    fn gpu_smoke() {
+        let mut p = EmbedPlugin::new();
+        let mut a = api();
+        let path = fixture().to_string_lossy().into_owned();
+        let val = p.worker(&mut a, "embedding.validate", json!({"model_path": path, "device": "gpu", "runtime": "tract"})).unwrap();
+        let dims = val["dims"].as_u64().unwrap() as usize;
+        let out = p.worker(&mut a, "embedding.embed", json!({
+            "model_path": path, "device": "gpu", "runtime": "tract",
+            "texts": [{"text":"gpu smoke hello"}, {"text":"gpu smoke world"}]
+        })).unwrap_or_else(|e| panic!("GPU smoke (tract) failed: {e}"));
+        let vecs = out["vectors"].as_array().unwrap();
+        assert_eq!(vecs.len(), 2);
+        for v in vecs {
+            let vals: Vec<f32> = v.as_array().unwrap().iter().map(|x| x.as_f64().unwrap() as f32).collect();
+            assert_eq!(vals.len(), dims);
+            assert!(vals.iter().all(|x| x.is_finite()), "gpu output finite");
+        }
+    }
+
+    #[test]
     fn validate_embed_concurrent_missing_corrupt_and_invalidation() {
         let mut p = EmbedPlugin::new();
         let mut a = api();
