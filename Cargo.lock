@@ -200,6 +200,7 @@ dependencies = [
 name = "tarpi-m2v-embed"
 version = "0.1.0"
 dependencies = [
+ "crc32fast",
  "dirs",
  "m2v",
  "serde_json",
