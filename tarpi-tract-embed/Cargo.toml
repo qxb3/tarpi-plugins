@@ -1,0 +1,21 @@
+[package]
+name = "tarpi-tract-embed"
+version = "0.1.0"
+edition = "2021"
+
+[lib]
+crate-type = ["cdylib"]
+
+[features]
+default = ["tract"]
+tract = []
+
+[dependencies]
+tarpi-plugin = { git = "https://github.com/qxb3/tarpi", tag = "plugin-sdk-v1.0.0" }
+serde_json = "1"
+dirs = "5"
+tokenizers = { version = "1.0.1", default-features = false, features = ["wordpiece", "normalizers", "convert", "regex"] }
+tract-onnx = { version = "0.23.12", default-features = false }
+tract-linalg = { version = "0.23.12", features = ["multithread-mm"] }
+# Temporary crates.io fork until the Android Vulkan-only wgpu change lands upstream.
+tract-wgpu = { package = "tarpi-tract-wgpu", version = "=0.23.12" }
