@@ -1,0 +1,12 @@
+[package]
+name = "tarpi-tool-call"
+version = "0.1.0"
+edition = "2021"
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+tarpi-plugin = { git = "https://github.com/qxb3/tarpi", tag = "plugin-sdk-v1.0.0" }
+serde_json = "1"
+chrono = { version = "0.4", default-features = false, features = ["clock"] }
