@@ -1,0 +1,7 @@
+[plugin]
+id = "dev.qxb3.tarpi-onnx-embed"
+name = "Tarpi ONNX Embed"
+version = "0.1.0"
+abi = 1
+description = "LocalOnnx embedding runtime plugin: ONNX Runtime inference."
+assets = ["*webgpu_dawn*"]
