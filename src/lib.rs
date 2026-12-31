@@ -1016,6 +1016,110 @@ export!(GitPlugin);
 mod tests {
     use super::*;
 
+    fn api() -> Api {
+        Api::from_host(std::ptr::null(), "dev.qxb3.tarpi-git-sync", true)
+    }
+
+    fn git(args: &[&str], cwd: &Path) {
+        let out = Command::new("git").args(args).current_dir(cwd).output().unwrap();
+        assert!(out.status.success(), "git {:?}: {}", args, String::from_utf8_lossy(&out.stderr));
+    }
+
+    #[test]
+    fn provider_roundtrip_prefix_conflict_fetch_and_status() {
+        let base = std::env::temp_dir().join(format!(
+            "tarpi-git-plugin-test-{}-{}",
+            std::process::id(),
+            Instant::now().elapsed().as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        let remote = base.join("remote.git");
+        let local = base.join("local");
+        let data = base.join("data");
+        std::fs::create_dir_all(&local).unwrap();
+        std::fs::create_dir_all(&data).unwrap();
+        std::fs::create_dir_all(&remote).unwrap();
+        git(&["init", "--bare", "-q"], &remote);
+        let remote_s = format!("file://{}", remote.display());
+        let cfg = json!({"remote": remote_s, "branch": "data", "path": "/prefix", "auth": "auto"});
+        let paths = json!({"local": local, "data_root": data});
+        let mut p = GitPlugin::new();
+        let mut a = api();
+        let prep = p.worker(&mut a, "sync.prepare", json!({"config": cfg, "paths": paths, "purpose": "sync"})).unwrap();
+        assert!(prep["workspace_key"].as_str().unwrap().starts_with("git-"));
+        let open = p.worker(&mut a, "sync.open", json!({"config": cfg, "paths": {"local": local, "data_root": data, "workspace": base.join("ws")}, "workspace_key": prep["workspace_key"]})).unwrap();
+        let token = open["session_token"].as_str().unwrap().to_string();
+        let head0 = p.worker(&mut a, "sync.head", json!({"session_token": token})).unwrap();
+        assert_eq!(head0["revision"], "");
+        // Missing .item-settings selects nothing (matches legacy Git behavior).
+        p.worker(&mut a, "sync.set_scope", json!({"session_token": token, "scope": ["api"]})).unwrap();
+        let head_base = p.worker(&mut a, "sync.head", json!({"session_token": token})).unwrap();
+        let base_rev = head_base["revision"].as_str().unwrap().to_string();
+        let commit = p.worker(&mut a, "sync.commit", json!({
+            "session_token": token, "expected_revision": base_rev,
+            "puts": [{"path": "api.yaml", "bytes": b"active: x\n".to_vec(), "mtime": 0}],
+            "deletes": []
+        })).unwrap();
+        assert_eq!(commit["outcome"], "committed");
+        let rev1 = commit["revision"].as_str().unwrap().to_string();
+        // Stale expected revision yields a conflict, not a lost update.
+        let conflict = p.worker(&mut a, "sync.commit", json!({
+            "session_token": token, "expected_revision": "",
+            "puts": [{"path": "api.yaml", "bytes": b"active: y\n".to_vec(), "mtime": 0}],
+            "deletes": []
+        })).unwrap();
+        assert_eq!(conflict["outcome"], "conflict");
+        let head = p.worker(&mut a, "sync.head", json!({"session_token": token})).unwrap();
+        assert_eq!(head["revision"], rev1);
+        let entries = head["entries"].as_array().unwrap();
+        assert!(entries.iter().any(|e| e["path"] == "api.yaml"));
+        let fetched = p.worker(&mut a, "sync.fetch", json!({"session_token": token, "revision": rev1, "paths": ["api.yaml"]})).unwrap();
+        let arr = fetched.as_array().unwrap();
+        assert_eq!(arr.len(), 1);
+        let bytes: Vec<u8> = arr[0]["bytes"].as_array().unwrap().iter().map(|v| v.as_u64().unwrap() as u8).collect();
+        assert_eq!(bytes, b"active: x\n");
+        // Prefix is honored in repository, hidden in virtual paths.
+        let tree = Command::new("git").args(["--git-dir", remote.to_str().unwrap(), "ls-tree", "-r", "--name-only", "refs/heads/data"]).output().unwrap();
+        let tree = String::from_utf8_lossy(&tree.stdout);
+        assert!(tree.contains("prefix/api.yaml"), "{tree}");
+        // set_scope writes .item-settings and read-head hides it.
+        p.worker(&mut a, "sync.set_scope", json!({"session_token": token, "scope": ["chat", "config"]})).unwrap();
+        let head2 = p.worker(&mut a, "sync.head", json!({"session_token": token})).unwrap();
+        assert_eq!(head2["scope"], json!(["chat", "config"]));
+        assert!(!head2["entries"].as_array().unwrap().iter().any(|e| e["path"] == ".item-settings"));
+        let status = p.worker(&mut a, "sync.status", json!({"session_token": token})).unwrap();
+        assert!(status["lines"].as_array().unwrap().iter().any(|l| l.as_str().unwrap().contains("branch data")));
+        p.worker(&mut a, "sync.close", json!({"session_token": token})).unwrap();
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn auth_config_errors_and_cache_adoption() {
+        let remote = std::env::temp_dir().join(format!("tarpi-git-auth-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&remote);
+        std::fs::create_dir_all(&remote).unwrap();
+        git(&["init", "--bare", "-q"], &remote);
+        let cfg = json!({"remote": format!("file://{}", remote.display())});
+        let mut p = GitPlugin::new();
+        let mut a = api();
+        let local = remote.join("local");
+        let data = remote.join("data");
+        std::fs::create_dir_all(&local).unwrap();
+        std::fs::create_dir_all(&data).unwrap();
+        // Cache adoption: old default data_root == local uses the legacy `git` key.
+        let prep = p.worker(&mut a, "sync.prepare", json!({"config": cfg, "paths": {"local": local, "data_root": local}, "purpose": "sync"})).unwrap();
+        assert_eq!(prep["workspace_key"], "git");
+        // Missing token env fails before touching the network.
+        let bad = json!({"remote": "https://example.invalid/r.git", "auth": "token", "token_env": "TARPI_TEST_MISSING_TOKEN_XYZ"});
+        let err = p.worker(&mut a, "sync.open", json!({"config": bad, "paths": {"local": local, "data_root": data}, "workspace_key": "git-x"})).unwrap_err();
+        assert!(err.contains("TARPI_TEST_MISSING_TOKEN_XYZ"), "{err}");
+        // Auth/remote mismatches rejected by config parsing.
+        assert!(parse_config(&json!({"remote":"https://x/y","auth":"ssh"})).is_err());
+        assert!(parse_config(&json!({"remote":"git@x:y","auth":"token"})).is_err());
+        assert!(parse_config(&json!({"remote":"x","branch":"bad branch"})).is_err());
+        let _ = std::fs::remove_dir_all(&remote);
+    }
+
     #[test]
     fn config_validation_and_paths() {
         let cfg = parse_config(&json!({"remote": "file:///tmp/repo"})).unwrap();
