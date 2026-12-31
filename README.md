@@ -16,6 +16,11 @@ tarpi plugin add https://github.com/qxb3/tarpi-tract-embed
 Saved `embeddings.yaml` `local_onnx` connections with runtime `tract` become available;
 without the plugin they remain preserved and report unavailable with guidance.
 
+## Documentation
+
+- [docs/USAGE.md](docs/USAGE.md): model layout, runtime/device behavior, Termux notes and migration
+- [docs/TESTING.md](docs/TESTING.md): test coverage and GPU smoke evidence
+
 ## Build and test
 
 ```sh
