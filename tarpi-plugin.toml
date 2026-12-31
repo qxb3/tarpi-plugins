@@ -1,0 +1,6 @@
+[plugin]
+id = "dev.qxb3.tarpi-m2v-embed"
+name = "Tarpi M2V Embed"
+version = "0.1.0"
+abi = 1
+description = "LocalM2v embedding provider plugin for tarpi."
