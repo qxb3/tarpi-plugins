@@ -22,9 +22,9 @@ fn main() {
         println!("cargo:rustc-cfg=ort_webgpu");
     }
     if onnx && target == "x86_64-unknown-linux-gnu" {
-        println!("cargo:rustc-link-arg=-Wl,-rpath,$ORIGIN");
+        println!("cargo:rustc-link-arg=-Wl,-rpath,$ORIGIN:$ORIGIN/lib");
     }
     if onnx && target == "aarch64-apple-darwin" {
-        println!("cargo:rustc-link-arg=-Wl,-rpath,@loader_path");
+        println!("cargo:rustc-link-arg=-Wl,-rpath,@loader_path:@loader_path/lib");
     }
 }
