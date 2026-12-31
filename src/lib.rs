@@ -178,9 +178,95 @@ export!(EmbedPlugin);
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::path::PathBuf;
+
+    fn api() -> Api {
+        Api::from_host(std::ptr::null(), EmbedPlugin::ID, true)
+    }
+
+    fn fixture() -> PathBuf {
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/onnx-tiny")
+    }
+
+    fn copy_dir(src: &std::path::Path, dst: &std::path::Path) {
+        std::fs::create_dir_all(dst).unwrap();
+        for e in std::fs::read_dir(src).unwrap().flatten() {
+            let p = e.path();
+            let q = dst.join(e.file_name());
+            if p.is_dir() { copy_dir(&p, &q); } else { std::fs::copy(&p, &q).unwrap(); }
+        }
+    }
 
     #[test]
     fn valid_worker_contract() {
         assert_eq!(EmbedPlugin::ID, "dev.qxb3.tarpi-tract-embed");
+    }
+
+    #[test]
+    fn validate_embed_concurrent_missing_corrupt_and_invalidation() {
+        let mut p = EmbedPlugin::new();
+        let mut a = api();
+        let path = fixture().to_string_lossy().into_owned();
+        let val = p.worker(&mut a, "embedding.validate", json!({"model_path": path, "device": "cpu", "runtime": "tract"})).unwrap();
+        let dims = val["dims"].as_u64().unwrap() as usize;
+        assert!(dims > 0, "{val}");
+        assert_eq!(val["model_identity"].as_str().unwrap().contains("tract"), true);
+        // GPU validation only inspects metadata and reports dimensions too.
+        let gpu = p.worker(&mut a, "embedding.validate", json!({"model_path": path, "device": "gpu", "runtime": "tract"})).unwrap();
+        assert_eq!(gpu["dims"].as_u64().unwrap() as usize, dims);
+        let embed = p.worker(&mut a, "embedding.embed", json!({
+            "model_path": path, "device": "cpu", "runtime": "tract",
+            "texts": [{"text":"hello world"}, {"text":"hello world"}, {"text":"other text"}]
+        })).unwrap();
+        let vecs = embed["vectors"].as_array().unwrap();
+        assert_eq!(vecs.len(), 3);
+        assert_eq!(vecs[0].as_array().unwrap().len(), dims);
+        assert_eq!(vecs[0], vecs[1], "deterministic identical input");
+        for v in vecs {
+            let vals: Vec<f32> = v.as_array().unwrap().iter().map(|x| x.as_f64().unwrap() as f32).collect();
+            assert!(vals.iter().all(|x| x.is_finite()), "finite vectors");
+        }
+        // Concurrent embeddings share the model cache safely.
+        let threads: Vec<_> = (0..4).map(|i| {
+            let path = path.clone();
+            std::thread::spawn(move || {
+                let mut p = EmbedPlugin::new();
+                let mut a = api();
+                let out = p.worker(&mut a, "embedding.embed", json!({
+                    "model_path": path, "device": "cpu", "runtime": "tract",
+                    "texts": [{"text": format!("concurrent {i}")}]
+                })).unwrap();
+                out["vectors"][0].as_array().unwrap().len()
+            })
+        }).collect();
+        for t in threads { assert_eq!(t.join().unwrap(), dims); }
+        // Missing and corrupt model paths fail clearly.
+        let missing = p.worker(&mut a, "embedding.validate", json!({"model_path": "/definitely/missing-onnx-dir", "device": "cpu"}));
+        assert!(missing.is_err());
+        let tmp = std::env::temp_dir().join(format!("tarpi-tract-onnx-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        copy_dir(&fixture(), &tmp);
+        let tpath = tmp.to_string_lossy().into_owned();
+        let v1 = p.worker(&mut a, "embedding.resolve", json!({"model_path": tpath, "device": "cpu", "runtime": "tract"})).unwrap();
+        assert!(v1["model_identity"].as_str().unwrap().starts_with("onnx:tract:"));
+        std::fs::write(tmp.join("onnx/model.onnx"), b"not an onnx model").unwrap();
+        let bad_validate = p.worker(&mut a, "embedding.validate", json!({"model_path": tpath, "device": "cpu"}));
+        // Metadata validate succeeds for a syntactically present model; resolve/embed must not reuse the stale cached handle.
+        let _ = bad_validate;
+        // Wait past the metadata refresh TTL so the changed file is re-statted.
+        std::thread::sleep(std::time::Duration::from_millis(2100));
+        let bad = p.worker(&mut a, "embedding.resolve", json!({
+            "model_path": tpath, "device": "cpu", "runtime": "tract"
+        }));
+        // A changed size/stamp invalidates the handle cache; either resolve or a
+        // subsequent embed must fail on the corrupt model.
+        let bad = match bad {
+            Err(e) => Err(e),
+            Ok(_) => p.worker(&mut a, "embedding.embed", json!({
+                "model_path": tpath, "device": "cpu", "runtime": "tract", "texts": [{"text":"x"}]
+            })),
+        };
+        assert!(bad.is_err(), "changed/corrupt model must invalidate cached handle");
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }
