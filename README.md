@@ -15,6 +15,11 @@ tarpi plugin add https://github.com/qxb3/tarpi-onnx-embed
 Saved `embeddings.yaml` connections with runtime `ort` become available; without the
 plugin they remain preserved and report unavailable. Model files are local only.
 
+## Documentation
+
+- [docs/USAGE.md](docs/USAGE.md): model layout, ONNX Runtime behavior, bundled Dawn library and migration
+- [docs/TESTING.md](docs/TESTING.md): test coverage and GPU smoke evidence
+
 ## Build and test
 
 ```sh
