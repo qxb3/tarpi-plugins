@@ -1,6 +1,6 @@
 [plugin]
 id = "dev.qxb3.tarpi-git-sync"
 name = "Tarpi Git Sync"
-version = "0.2.0"
+version = "0.3.0"
 abi = 1
 description = "Git sync provider plugin for tarpi (provider id: git)."

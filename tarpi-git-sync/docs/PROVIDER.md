@@ -36,7 +36,7 @@ completion events.
 | `serve` / `connect --use server` | built into tarpi, works with `--disable-plugins` |
 
 Repo: https://github.com/qxb3/tarpi-plugins/tree/main/tarpi-git-sync  
-Provider id: `git` (version 0.2.0)
+Provider id: `git` (version 0.3.0)
 
 Existing `.item-settings` scope names are preserved. New plugin category names
 `x.<plugin-id>.<category>` are additive; old peers ignore unknown names validly. Use
