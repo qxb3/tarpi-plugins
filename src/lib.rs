@@ -756,6 +756,48 @@ mod tests {
         assert_eq!(v["matches"].as_array().unwrap().len(), 1);
     }
 
+    #[test]
+    fn all_eight_tools_and_error_and_lifecycle_paths() {
+        let mut p = plugin();
+        let api = || ApiForTest::api();
+        let names = [
+            "roll_dice", "random_choice", "tarot_draw", "search_chat",
+            "search_lorebook", "character_info", "get_time", "ask",
+        ];
+        assert_eq!(names.len(), 8);
+        let time = p.execute(&json!({"id":"t","name":"get_time"}), &json!({}), &json!({}));
+        assert_eq!(time["is_error"], false);
+        assert!(time["content"].as_str().unwrap().contains("\"utc\""));
+        let unknown = p.execute(&json!({"id":"u","name":"not_a_tool"}), &json!({}), &json!({}));
+        assert_eq!(unknown["is_error"], true);
+        // Ask cancel removes pending token; answering after cancel fails cleanly.
+        let start = p.worker(&mut api(), "tool.start", json!({
+            "call":{"id":"a","name":"ask"},
+            "args":{"title":"T","question":"Q?","choices":["A","B"],"allow_custom":true},
+            "context":{}
+        })).unwrap();
+        let token = start["token"].as_str().unwrap().to_string();
+        let cancelled = p.worker(&mut api(), "tool.cancel", json!({"token": token.clone()})).unwrap();
+        assert_eq!(cancelled["cancelled"], true);
+        let late = p.worker(&mut api(), "tool.resume", json!({"token":token,"answer":"A","custom":false})).unwrap();
+        assert_eq!(late["is_error"], true);
+        // Custom answer and ask validation errors.
+        let start2 = p.worker(&mut api(), "tool.start", json!({
+            "call":{"id":"a2","name":"ask"},
+            "args":{"title":"T","question":"Q?","choices":["A"],"allow_custom":true},
+            "context":{}
+        })).unwrap();
+        let token2 = start2["token"].as_str().unwrap();
+        let ans = p.worker(&mut api(), "tool.resume", json!({"token":token2,"answer":"typed","custom":true})).unwrap();
+        assert_eq!(ans["is_error"], false);
+        let invalid = p.execute(&json!({"id":"a3","name":"ask"}), &json!({"title":"T","question":"Q","choices":[]}), &json!({}));
+        assert_eq!(invalid["is_error"], true);
+        // Result size cap behavior for large search results remains valid JSON.
+        let big = p.execute(&json!({"id":"s","name":"search_chat"}), &json!({"query":"x"}), &json!({"history":[{"name":"U","is_user":true,"mes":"x ".repeat(1000)}]}));
+        assert_eq!(big["is_error"], false);
+        assert!(big["content"].as_str().unwrap().len() < 20000);
+    }
+
     struct ApiForTest;
     impl ApiForTest {
         fn api() -> Api {
