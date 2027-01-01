@@ -1,8 +1,9 @@
 # tarpi-plugins
 
 Official collection of native [tarpi](https://github.com/qxb3/tarpi) plugins. Each
-plugin lives in its own directory, builds as a `cdylib`, and pins the tarpi plugin SDK
-tag `plugin-sdk-v1.0.0`.
+plugin lives in its own directory, builds as a `cdylib`, and pins a tarpi plugin SDK
+tag (`tarpi-git-sync`: `plugin-sdk-v1.1.0`; other plugins currently
+`plugin-sdk-v1.0.0`).
 
 Plugins are native trusted code with your full user access: installing one runs
 `cargo build` (including build scripts), and loading one runs arbitrary code in-process

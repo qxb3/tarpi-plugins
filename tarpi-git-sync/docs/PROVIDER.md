@@ -29,14 +29,14 @@ completion events.
 
 | Before | After |
 | --- | --- |
-| built-in `tarpi git-sync ...` | plugin provider `git`; `tarpi git-sync ...` compatibility alias |
+| built-in `tarpi git-sync ...` | plugin provider `git`; plugin-declared `git-sync` CLI alias |
 | `sync.git:` config | unchanged raw `sync.git:` config parsed by plugin |
 | `remote/git*` caches/workspaces | preserved; plugin adopts existing cache dirs |
 | `connect --use git` | requires git plugin; fails with guidance if absent |
 | `serve` / `connect --use server` | built into tarpi, works with `--disable-plugins` |
 
 Repo: https://github.com/qxb3/tarpi-plugins/tree/main/tarpi-git-sync  
-Provider id: `git` (version 0.3.1)
+Provider id: `git` (version 0.4.0)
 
 Existing `.item-settings` scope names are preserved. New plugin category names
 `x.<plugin-id>.<category>` are additive; old peers ignore unknown names validly. Use

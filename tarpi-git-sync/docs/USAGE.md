@@ -1,7 +1,7 @@
 # Git sync provider
 
 Native tarpi sync provider plugin implementing provider id `git` over the Git CLI
-(SDK tag `plugin-sdk-v1.0.0`).
+(SDK tag `plugin-sdk-v1.1.0`) with the `git-sync` CLI alias.
 
 Implements `sync.prepare`, `sync.open`, `sync.head`, `sync.fetch`, `sync.commit`,
 `sync.set_scope`, `sync.status`, and `sync.close`: branch/path prefix, auth modes

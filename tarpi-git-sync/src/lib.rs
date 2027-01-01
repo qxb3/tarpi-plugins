@@ -1692,7 +1692,7 @@ impl GitPlugin {
 
 impl Plugin for GitPlugin {
     const ID: &'static str = "dev.qxb3.tarpi-git-sync";
-    const VERSION: &'static str = "0.3.1";
+    const VERSION: &'static str = "0.4.0";
 
     fn new() -> Self {
         Self {
@@ -1726,6 +1726,7 @@ impl Plugin for GitPlugin {
                     "max_git_history": {"type": "integer", "minimum": 0, "default": DEFAULT_MAX_GIT_HISTORY}
                 }
             }),
+            cli_aliases: vec!["git-sync".into()],
         }));
         Ok(())
     }
@@ -1914,7 +1915,7 @@ mod tests {
     use super::*;
 
     fn api() -> Api {
-        Api::from_host(std::ptr::null(), "dev.qxb3.tarpi-git-sync", true)
+        unsafe { Api::from_host(std::ptr::null(), "dev.qxb3.tarpi-git-sync", true) }
     }
 
     fn git(args: &[&str], cwd: &Path) {
