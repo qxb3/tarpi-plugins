@@ -681,6 +681,7 @@ struct GitSession {
     env: Vec<(String, String)>,
     _askpass: Option<PathBuf>,
     last_oids: HashMap<String, String>,
+    last_mtimes: HashMap<String, u64>,
     last_revision: String,
     last_scope: Option<Vec<String>>,
     last_head_json: Option<Value>,
@@ -1135,9 +1136,75 @@ impl GitSession {
         Ok(Some(new_tip))
     }
 
+    /// Last commit time (ms) touching each of `paths` at `oid`. Git stores
+    /// no per-file mtime, so conflict resolution uses the timestamp of the
+    /// latest commit that changed each path instead of the branch tip time.
+    fn log_path_mtimes(&self, oid: &str, paths: &[String]) -> HashMap<String, u64> {
+        let repo = self.repo_str();
+        let prefix = self.config.path.as_ref().map(|p| format!("{p}/"));
+        let mut args: Vec<String> = vec![
+            "--git-dir".into(),
+            repo.clone(),
+            "log".into(),
+            "--format=@%ct".into(),
+            "--name-only".into(),
+            oid.to_string(),
+        ];
+        if !paths.is_empty() && paths.len() <= 64 {
+            args.push("--".into());
+            for p in paths {
+                let full = match &self.config.path {
+                    Some(prefix) => format!("{prefix}/{p}"),
+                    None => p.clone(),
+                };
+                args.push(full);
+            }
+        }
+        let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
+        let Ok(out) = run_git_ok(&arg_refs, Some(&self.root), None, &self.env_refs()) else {
+            return HashMap::new();
+        };
+        let wanted: HashSet<&str> = if paths.len() <= 64 {
+            paths.iter().map(String::as_str).collect()
+        } else {
+            HashSet::new()
+        };
+        let mut mtimes: HashMap<String, u64> = HashMap::new();
+        let mut current_ms = 0u64;
+        for line in String::from_utf8_lossy(&out).lines() {
+            let line = line.trim_end_matches('\r');
+            if let Some(ts) = line.strip_prefix('@') {
+                current_ms = ts
+                    .parse::<u64>()
+                    .ok()
+                    .map(|s| s.saturating_mul(1000))
+                    .unwrap_or(0);
+                continue;
+            }
+            if line.is_empty() {
+                continue;
+            }
+            let rel = match &prefix {
+                Some(prefix) => match line.strip_prefix(prefix.as_str()) {
+                    Some(rest) => rest,
+                    None => continue,
+                },
+                None => line,
+            };
+            if !wanted.is_empty() && !wanted.contains(rel) {
+                continue;
+            }
+            if !mtimes.contains_key(rel) {
+                mtimes.insert(rel.to_string(), current_ms);
+            }
+        }
+        mtimes
+    }
+
     fn head(&mut self) -> Result<Value, String> {
         let Some(remote_oid) = self.ls_remote_head()? else {
             self.last_oids.clear();
+            self.last_mtimes.clear();
             self.last_revision.clear();
             self.last_scope = Some(Vec::new());
             self.last_head_json = None;
@@ -1167,6 +1234,21 @@ impl GitSession {
                                 .collect()
                         });
                     self.last_revision = remote_oid;
+                    self.last_mtimes = cached
+                        .get("entries")
+                        .and_then(Value::as_array)
+                        .map(|entries| {
+                            entries
+                                .iter()
+                                .filter_map(|e| {
+                                    Some((
+                                        e.get("path")?.as_str()?.to_string(),
+                                        e.get("mtime")?.as_u64()?,
+                                    ))
+                                })
+                                .collect()
+                        })
+                        .unwrap_or_default();
                     self.last_head_json = Some(cached.clone());
                     if let Some(count) = history_count {
                         self.verified_history = Some((self.last_revision.clone(), count));
@@ -1259,7 +1341,6 @@ impl GitSession {
         let scope_set: HashSet<String> = scope_names.iter().cloned().collect();
         let mut unreadable = Vec::new();
         let mut pending: Vec<(String, String)> = Vec::new();
-        self.last_oids.clear();
         for chunk in tree.split(|b| *b == 0) {
             if chunk.is_empty() {
                 continue;
@@ -1328,20 +1409,43 @@ impl GitSession {
         if dirty {
             self.persist_blob_hashes();
         }
+        let prev_oids = self.last_oids.clone();
+        let prev_mtimes = std::mem::take(&mut self.last_mtimes);
+        let mut mtimes: HashMap<String, u64> = HashMap::new();
+        let mut need_times: Vec<String> = Vec::new();
+        for (rel, blob_oid) in &pending {
+            if prev_oids.get(rel) == Some(blob_oid) {
+                if let Some(t) = prev_mtimes.get(rel) {
+                    mtimes.insert(rel.clone(), *t);
+                    continue;
+                }
+            }
+            need_times.push(rel.clone());
+        }
+        if !need_times.is_empty() {
+            let found = self.log_path_mtimes(&oid, &need_times);
+            for rel in need_times {
+                let t = found.get(&rel).copied().unwrap_or(commit_ms);
+                mtimes.insert(rel, t);
+            }
+        }
         let mut entries = Vec::with_capacity(pending.len());
+        self.last_oids.clear();
         for (rel, blob_oid) in pending {
             let Some((size, hash)) = self.blob_hashes.get(&blob_oid).cloned() else {
                 unreadable.push(rel);
                 continue;
             };
+            let mtime = mtimes.get(&rel).copied().unwrap_or(commit_ms);
             self.last_oids.insert(rel.clone(), blob_oid);
             entries.push(json!({
                 "path": rel,
                 "size": size,
-                "mtime": commit_ms,
+                "mtime": mtime,
                 "hash": hash,
             }));
         }
+        self.last_mtimes = mtimes;
         entries.sort_by(|a, b| {
             a.get("path")
                 .and_then(|v| v.as_str())
@@ -1510,11 +1614,13 @@ impl GitSession {
                     }
                     for path in deletes {
                         self.last_oids.remove(path);
+                        self.last_mtimes.remove(path);
                     }
                     let touches_settings = puts.iter().any(|(p, _)| p == ITEM_SETTINGS_FILE)
                         || deletes.iter().any(|p| p == ITEM_SETTINGS_FILE);
                     if touches_settings {
                         self.last_head_json = None;
+                        self.last_mtimes.clear();
                     } else if let Some(cached) = self.last_head_json.clone() {
                         if cached.get("revision").and_then(|x| x.as_str()) == Some(expected_revision) {
                             let now_ms = std::time::SystemTime::now()
@@ -1544,6 +1650,7 @@ impl GitSession {
                                     "mtime": now_ms,
                                     "hash": fnv_hex(bytes),
                                 }));
+                                self.last_mtimes.insert(path.clone(), now_ms);
                             }
                             entries.sort_by(|a, b| {
                                 a.get("path")
@@ -1581,6 +1688,7 @@ impl GitSession {
                             self.store_cached_head(rev, &updated, history_count);
                         } else {
                             self.last_head_json = None;
+                            self.last_mtimes.clear();
                         }
                     }
                 }
@@ -1796,6 +1904,7 @@ impl Plugin for GitPlugin {
                         env: env_vec,
                         _askpass: askpass,
                         last_oids: HashMap::new(),
+                        last_mtimes: HashMap::new(),
                         last_revision: String::new(),
                         last_scope: None,
                         last_head_json: None,
@@ -2500,4 +2609,41 @@ mod tests {
         let _ = std::fs::remove_dir_all(&base);
         let _ = std::fs::remove_dir_all(&base2);
     }
+    #[test]
+    fn head_mtime_is_the_last_commit_touching_each_path() {
+        let base = unique_base("mtime");
+        let remote = base.join("remote.git");
+        std::fs::create_dir_all(&remote).unwrap();
+        git(&["init", "--bare", "-q"], &remote);
+        let mut p = GitPlugin::new();
+        let mut a = api();
+        let (token, _local, _data) = open_git_session(&mut p, &mut a, &base, &remote, 0);
+        let rev0 = p
+            .worker(&mut a, "sync.set_scope", json!({"session_token": token, "scope": ["api", "formatting"]}))
+            .unwrap();
+        assert!(rev0["ok"].as_bool().unwrap_or(false), "{rev0}");
+        let head = p.worker(&mut a, "sync.head", json!({"session_token": token})).unwrap();
+        let rev = head["revision"].as_str().unwrap().to_string();
+        let rev = commit_file(&mut p, &mut a, &token, &rev, "api.yaml", b"active: one\n".to_vec());
+        let first = p.worker(&mut a, "sync.head", json!({"session_token": token})).unwrap();
+        let first_mtime = first["entries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|e| e["path"] == "api.yaml")
+            .unwrap()["mtime"]
+            .as_u64()
+            .unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(1100));
+        commit_file(&mut p, &mut a, &token, &rev, "formatting.yaml", b"user: hi\n".to_vec());
+        let second = p.worker(&mut a, "sync.head", json!({"session_token": token})).unwrap();
+        let entries = second["entries"].as_array().unwrap();
+        let api_mtime = entries.iter().find(|e| e["path"] == "api.yaml").unwrap()["mtime"].as_u64().unwrap();
+        let fmt_mtime = entries.iter().find(|e| e["path"] == "formatting.yaml").unwrap()["mtime"].as_u64().unwrap();
+        assert_eq!(api_mtime, first_mtime, "unchanged file keeps its path commit time");
+        assert!(fmt_mtime > api_mtime, "newly changed file gets the newer commit time: {api_mtime} vs {fmt_mtime}");
+        p.worker(&mut a, "sync.close", json!({"session_token": token})).unwrap();
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
 }
