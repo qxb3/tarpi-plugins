@@ -13,8 +13,7 @@ name: Release
 on:
   push:
     tags:
-      - "*-v*"
-      - "v*"
+      - "*"
   workflow_dispatch:
     inputs:
       tag:
@@ -91,7 +90,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           key: plugin-${{ matrix.member }}-${{ matrix.triple }}
-          workspaces: . -> target
+          workspaces: ${{ matrix.member }} -> ${{ github.workspace }}/target
       - name: Cross linker (where needed)
         if: matrix.apt != ''
         shell: bash

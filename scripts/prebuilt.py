@@ -366,9 +366,14 @@ def cmd_validate_tag(args: argparse.Namespace) -> None:
     print(json.dumps(out, indent=2, sort_keys=True))
 
 
+def cdylib_stem(crate: str) -> str:
+    # Cargo replaces '-' with '_' in library artifact names.
+    return crate.replace("-", "_")
+
+
 def cmd_find_binary(args: argparse.Namespace) -> None:
     triple = args.triple
-    crate = args.crate
+    crate = cdylib_stem(args.crate)
     rel = Path(args.target_dir) / triple / "release"
     if "windows" in triple:
         names = [f"{crate}.dll", f"lib{crate}.dll"]
@@ -515,7 +520,7 @@ def cmd_package(args: argparse.Namespace) -> None:
     binary = Path(args.binary).resolve() if args.binary else None
     if binary is None:
         rel = target_dir / args.target / "release"
-        crate = meta["crate"]
+        crate = cdylib_stem(meta["crate"])
         if "windows" in args.target:
             names = [f"{crate}.dll", f"lib{crate}.dll"]
         elif "darwin" in args.target or "apple" in args.target:
