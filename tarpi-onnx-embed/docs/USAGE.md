@@ -91,9 +91,9 @@ tarpi package plus the optional plugin collection.
 
 ## Prebuilt releases
 
-- Release tag: `tarpi-onnx-embed-v<version>` — Prebuilt release tag is `tarpi-onnx-embed-v<version>` (current `tarpi-onnx-embed-v0.1.0`). `x86_64-pc-windows-gnu` is intentionally omitted from the prebuilt target matrix (upstream ONNX Runtime Windows binaries are MSVC; build from source on Windows if needed).
-- Supported prebuilt targets: `x86_64-unknown-linux-gnu`, `aarch64-unknown-linux-gnu`, `armv7-unknown-linux-gnueabihf`, `aarch64-linux-android`, `armv7-linux-androideabi`, `x86_64-linux-android`.
-- Assets: `manifest.assets = ["*webgpu_dawn*"]`; the Linux x86_64 build resolves and packages `libwebgpu_dawn.so` under `lib/`, while other targets may resolve zero wildcard matches. Android/ARMv7 builds load `libonnxruntime.so` dynamically from system/`$PREFIX` paths or `ORT_DYLIB_PATH`.
+- Release tag: `tarpi-onnx-embed-v<version>` — Prebuilt release tag is `tarpi-onnx-embed-v<version>` (current `tarpi-onnx-embed-v0.1.0`). Prebuilt releases currently support only `x86_64-unknown-linux-gnu` and `aarch64-unknown-linux-gnu`; other targets (including Windows GNU and Android/ARMv7) are intentionally omitted because the pinned ONNX Runtime rc API does not build there — use a source build on those targets.
+- Supported prebuilt targets: `x86_64-unknown-linux-gnu`, `aarch64-unknown-linux-gnu`.
+- Assets: `manifest.assets = ["*webgpu_dawn*"]`; the Linux x86_64 build resolves and packages `libwebgpu_dawn.so` under `lib/`, while aarch64 resolves zero wildcard matches.
 - Install from the GitHub Release (no cargo/rustc; source build stays the default, no
   `--source` flag and no auto-prebuilt fallback):
   ```sh

@@ -81,7 +81,7 @@ GNU):
 | tarpi-tool-call | `tarpi-tool-call-v<version>` | all 7 | No extra `lib/` assets. |
 | tarpi-m2v-embed | `tarpi-m2v-embed-v<version>` | all 7 | No extra `lib/` assets; models are user-supplied. |
 | tarpi-tract-embed | `tarpi-tract-embed-v<version>` | all 7 | No extra `lib/` assets; models are user-supplied. |
-| tarpi-onnx-embed | `tarpi-onnx-embed-v<version>` | 6: all targets except `x86_64-pc-windows-gnu` (ONNX Runtime release matrix uses MSVC on Windows; Linux/Android load dynamic libraries where applicable) | `manifest.assets = ["*webgpu_dawn*"]` packages resolved `libwebgpu_dawn.so` on Linux x86_64; other targets may resolve zero wildcard assets. Android/ARMv7 need system/`$PREFIX` `libonnxruntime.so` or `ORT_DYLIB_PATH`. |
+| tarpi-onnx-embed | `tarpi-onnx-embed-v<version>` | 2: `x86_64-unknown-linux-gnu`, `aarch64-unknown-linux-gnu` (Windows GNU and Android/ARMv7 omitted: pinned ONNX Runtime rc API does not build there; use source build) | `manifest.assets = ["*webgpu_dawn*"]` packages resolved `libwebgpu_dawn.so` under `lib/` on Linux x86_64; aarch64 resolves zero wildcard assets. |
 
 Release workflow: `.github/workflows/release.yml` validates the tag against the member
 directory/manifest/Cargo version/SDK pin (`scripts/prebuilt.py validate-tag`), builds

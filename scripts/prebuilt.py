@@ -99,16 +99,12 @@ SUPPORTED_TARGETS = {
     "tarpi-tool-call": ALL_TARGETS,
     "tarpi-m2v-embed": ALL_TARGETS,
     "tarpi-tract-embed": ALL_TARGETS,
-    # ONNX Runtime release binaries are bundled for Linux x86_64/aarch64; other
-    # Linux/Android targets load libonnxruntime dynamically. Windows GNU is not
-    # a supported ONNX Runtime target in this matrix (MSVC is upstream's build).
+    # ONNX Runtime prebuilt releases are available for Linux x86_64/aarch64;
+    # other targets currently do not compile against the pinned ort rc API and
+    # are intentionally omitted from prebuilt metadata (source builds remain).
     "tarpi-onnx-embed": [
         "x86_64-unknown-linux-gnu",
         "aarch64-unknown-linux-gnu",
-        "armv7-unknown-linux-gnueabihf",
-        "aarch64-linux-android",
-        "armv7-linux-androideabi",
-        "x86_64-linux-android",
     ],
 }
 
