@@ -1876,6 +1876,9 @@ impl Plugin for GitPlugin {
                 if let Some(prefix) = &session.config.path {
                     lines.push(format!("path: {prefix}"));
                 }
+                lines.push(format!("clean_api_keys: {}", session.config.clean_api_keys));
+                lines.push(format!("interval_secs: {}", session.config.interval_secs));
+                lines.push(format!("max_git_history: {}", session.config.max_git_history));
                 if let Some(ref h) = head {
                     let short: String = h.chars().take(12).collect();
                     lines.push(format!("last commit: {short}"));
@@ -1982,7 +1985,16 @@ mod tests {
         assert_eq!(head2["scope"], json!(["chat", "config"]));
         assert!(!head2["entries"].as_array().unwrap().iter().any(|e| e["path"] == ".item-settings"));
         let status = p.worker(&mut a, "sync.status", json!({"session_token": token})).unwrap();
-        assert!(status["lines"].as_array().unwrap().iter().any(|l| l.as_str().unwrap().contains("branch data")));
+        let status_lines: Vec<&str> = status["lines"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|l| l.as_str().unwrap())
+            .collect();
+        assert!(status_lines.iter().any(|l| l.contains("branch data")), "{status_lines:?}");
+        assert!(status_lines.iter().any(|l| *l == "clean_api_keys: true"), "{status_lines:?}");
+        assert!(status_lines.iter().any(|l| *l == "interval_secs: 60"), "{status_lines:?}");
+        assert!(status_lines.iter().any(|l| *l == "max_git_history: 500"), "{status_lines:?}");
         p.worker(&mut a, "sync.close", json!({"session_token": token})).unwrap();
         let _ = std::fs::remove_dir_all(&base);
     }
