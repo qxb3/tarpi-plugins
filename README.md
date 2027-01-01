@@ -5,9 +5,11 @@ plugin lives in its own directory, builds as a `cdylib`, and pins a tarpi plugin
 tag (`tarpi-git-sync`: `plugin-sdk-v1.1.0`; other plugins currently
 `plugin-sdk-v1.0.0`).
 
-Plugins are native trusted code with your full user access: installing one runs
-`cargo build` (including build scripts), and loading one runs arbitrary code in-process
-with no permissions or sandbox. Only install plugins whose source you trust.
+Plugins are native trusted code with your full user access: installing from source
+runs `cargo build` (including build scripts), installing prebuilt release archives
+extracts native binaries, and loading either form runs arbitrary code in-process with no
+permissions or sandbox. Checksums/source-commit binding are integrity checks, not
+signatures. Only install plugins and release archives you trust.
 
 ## Plugins
 
@@ -21,6 +23,8 @@ with no permissions or sandbox. Only install plugins whose source you trust.
 
 ## Install
 
+Source build is the default:
+
 ```sh
 tarpi plugin add qxb3/tarpi-plugins
 ```
@@ -33,7 +37,19 @@ cancels). Install every plugin without prompting with:
 tarpi plugin add qxb3/tarpi-plugins --all
 ```
 
-Show installed plugins and manage individual group members by repository path:
+Opt into prebuilt release archives with `--prebuilt` (no cargo/rustc required; there is
+no `--source` flag and no auto-prebuilt fallback):
+
+```sh
+tarpi plugin add qxb3/tarpi-plugins --prebuilt
+tarpi plugin add qxb3/tarpi-plugins --all --prebuilt --quiet
+tarpi plugin add qxb3/tarpi-plugins:tarpi-git-sync --prebuilt
+# Offline local archive (no clone or network):
+tarpi plugin add ./tarpi-git-sync-0.4.0-x86_64-unknown-linux-gnu.tar.gz --prebuilt
+```
+
+Show installed plugins (including `ORIGIN`/`TARGET`) and manage individual group
+members by repository path:
 
 ```sh
 tarpi plugin list
@@ -46,6 +62,36 @@ tarpi plugin remove qxb3/tarpi-plugins/tarpi-git-sync --purge
 For full URLs and local paths, append the member path with `#`, for example
 `https://github.com/qxb3/tarpi-plugins#tarpi-git-sync` or
 `file:///path/to/tarpi-plugins#tarpi-git-sync`.
+
+## Prebuilt releases
+
+Each grouped member has its own release tag `<member-dir>-v<version>` (for example
+`tarpi-git-sync-v0.4.0`). A release contains deterministic per-target `.tar.gz` archives
+(`plugin.<ext>`, resolved `lib/...` assets, `manifest.json`, `build.json`) plus one
+combined `prebuilt.json` metadata asset. Source builds remain the default; only
+`--prebuilt` (or an offline `.tar.gz --prebuilt`) uses these assets, and unsupported
+targets/missing entries fail with available targets listed.
+
+Target matrix (mirrors tarpi's release binaries; Android/Termux distinct from Linux
+GNU):
+
+| Plugin | Release tag | Supported prebuilt targets | Notes / assets |
+| --- | --- | --- | --- |
+| tarpi-git-sync | `tarpi-git-sync-v<version>` | all 7: `x86_64-unknown-linux-gnu`, `aarch64-unknown-linux-gnu`, `armv7-unknown-linux-gnueabihf`, `x86_64-pc-windows-gnu`, `aarch64-linux-android`, `armv7-linux-androideabi`, `x86_64-linux-android` | No extra `lib/` assets; Git CLI must be installed at runtime. |
+| tarpi-tool-call | `tarpi-tool-call-v<version>` | all 7 | No extra `lib/` assets. |
+| tarpi-m2v-embed | `tarpi-m2v-embed-v<version>` | all 7 | No extra `lib/` assets; models are user-supplied. |
+| tarpi-tract-embed | `tarpi-tract-embed-v<version>` | all 7 | No extra `lib/` assets; models are user-supplied. |
+| tarpi-onnx-embed | `tarpi-onnx-embed-v<version>` | 6: all targets except `x86_64-pc-windows-gnu` (ONNX Runtime release matrix uses MSVC on Windows; Linux/Android load dynamic libraries where applicable) | `manifest.assets = ["*webgpu_dawn*"]` packages resolved `libwebgpu_dawn.so` on Linux x86_64; other targets may resolve zero wildcard assets. Android/ARMv7 need system/`$PREFIX` `libonnxruntime.so` or `ORT_DYLIB_PATH`. |
+
+Release workflow: `.github/workflows/release.yml` validates the tag against the member
+directory/manifest/Cargo version/SDK pin (`scripts/prebuilt.py validate-tag`), builds
+the supported target matrix on Linux (cross linkers, Windows GNU MinGW, Android NDK
+r30), packages archives with `scripts/prebuilt.py package`, uploads artifacts, then
+merges metadata fragments into one `prebuilt.json` with
+`scripts/prebuilt.py collect`, verifies each archive with
+`scripts/prebuilt.py verify-archive`, and publishes all assets to the GitHub Release.
+Per-plugin release checklist and verification commands are also in each plugin's
+`README.md`, `AGENTS.md`, and `docs/*.md`.
 
 ## Development
 

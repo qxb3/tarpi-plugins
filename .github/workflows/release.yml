@@ -1,0 +1,218 @@
+name: Release
+
+# Builds prebuilt plugin archives for every supported target in tarpi's release
+# binary matrix and publishes one combined `prebuilt.json` alongside the
+# target archives on a GitHub Release.
+#
+# Release tags:
+#   grouped repository member: <member-dir>-v<version>   (e.g. tarpi-git-sync-v0.4.0)
+#   single-plugin repository:  v<version>
+#
+# The workflow can also be dispatched manually with an existing tag. Tick
+# `dry_run` to build and stage assets without publishing the release.
+on:
+  push:
+    tags:
+      - "*-v*"
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Existing release tag, e.g. tarpi-git-sync-v0.4.0"
+        required: true
+        type: string
+      dry_run:
+        description: "Build and stage assets without publishing a release"
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: prebuilt-release-${{ inputs.tag || github.ref_name }}-${{ inputs.dry_run || 'publish' }}
+  cancel-in-progress: false
+
+jobs:
+  prepare:
+    name: validate ${{ inputs.tag || github.ref_name }}
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.meta.outputs.tag }}
+      source_commit: ${{ steps.meta.outputs.source_commit }}
+      member: ${{ steps.meta.outputs.member }}
+      crate: ${{ steps.meta.outputs.crate }}
+      plugin_id: ${{ steps.meta.outputs.plugin_id }}
+      version: ${{ steps.meta.outputs.version }}
+      sdk_tag: ${{ steps.meta.outputs.sdk_tag }}
+      abi_minor: ${{ steps.meta.outputs.abi_minor }}
+      built_at: ${{ steps.meta.outputs.built_at }}
+      matrix: ${{ steps.meta.outputs.matrix }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag || github.ref_name }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Validate tag / member / version / manifest consistency
+        id: meta
+        shell: bash
+        env:
+          TAG: ${{ inputs.tag || github.ref_name }}
+        run: |
+          set -euo pipefail
+          HEAD=$(git rev-parse HEAD)
+          TAG_COMMIT=$(git rev-parse "${TAG}^{commit}")
+          if [ "$HEAD" != "$TAG_COMMIT" ]; then
+            echo "::error::tag ${TAG} points at ${TAG_COMMIT}, checkout is ${HEAD}"
+            exit 1
+          fi
+          echo "built_at=$(git show -s --format=%ct "$HEAD")" >> "$GITHUB_OUTPUT"
+          python3 scripts/prebuilt.py validate-tag \
+            --root "$PWD" --tag "$TAG" --source-commit "$HEAD" \
+            --github-output "$GITHUB_OUTPUT"
+
+  build:
+    name: build ${{ matrix.member }} ${{ matrix.triple }}
+    needs: [prepare]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJson(needs.prepare.outputs.matrix) }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.prepare.outputs.tag }}
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.triple }}
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: plugin-${{ matrix.member }}-${{ matrix.triple }}
+          workspaces: . -> target
+      - name: Cross linker (where needed)
+        if: matrix.apt != ''
+        shell: bash
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq ${{ matrix.apt }}
+      - name: Android NDK r30 (what arm_build.sh defaults to)
+        if: matrix.kind == 'android'
+        shell: bash
+        run: |
+          curl -fsSL -o ndk.zip https://dl.google.com/android/repository/android-ndk-r30-linux.zip
+          unzip -q ndk.zip
+          rm ndk.zip
+      - name: Build plugin cdylib
+        shell: bash
+        env:
+          TRIPLE: ${{ matrix.triple }}
+          KIND: ${{ matrix.kind }}
+          LINKER: ${{ matrix.linker }}
+          MEMBER: ${{ matrix.member }}
+          CRATE: ${{ matrix.crate }}
+        run: |
+          set -euo pipefail
+          TU=$(printf '%s' "$TRIPLE" | tr 'a-z-' 'A-Z_')
+          TL=$(printf '%s' "$TRIPLE" | tr '-' '_')
+          if [ "$KIND" = "android" ]; then
+            NDK="$PWD/android-ndk-r30"
+            NDK_BIN="$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin"
+            case "$TRIPLE" in
+              aarch64-linux-android) CLANG=aarch64-linux-android ;;
+              armv7-linux-androideabi) CLANG=armv7a-linux-androideabi ;;
+              x86_64-linux-android) CLANG=x86_64-linux-android ;;
+              *) echo "::error::unsupported Android target $TRIPLE"; exit 1 ;;
+            esac
+            CC="$NDK_BIN/${CLANG}24-clang"
+            CXX="$NDK_BIN/${CLANG}24-clang++"
+            export "CC_${TL}=$CC"
+            export "CXX_${TL}=$CXX"
+            export "AR_${TL}=$NDK_BIN/llvm-ar"
+            export "RANLIB_${TL}=$NDK_BIN/llvm-ranlib"
+            export "CARGO_TARGET_${TU}_LINKER=$CC"
+            export "CARGO_TARGET_${TU}_AR=$NDK_BIN/llvm-ar"
+          elif [ -n "$LINKER" ]; then
+            export "CARGO_TARGET_${TU}_LINKER=$LINKER"
+          fi
+          if [ "$TRIPLE" = "x86_64-pc-windows-gnu" ]; then
+            export "CARGO_TARGET_${TU}_LINKER=x86_64-w64-mingw32-gcc"
+          fi
+          export CARGO_TARGET_DIR="$PWD/target"
+          cd "$MEMBER"
+          cargo build --release --locked --target "$TRIPLE"
+      - name: Package deterministic archive and metadata fragment
+        shell: bash
+        env:
+          TRIPLE: ${{ matrix.triple }}
+          MEMBER: ${{ matrix.member }}
+          CRATE: ${{ matrix.crate }}
+          SOURCE_COMMIT: ${{ needs.prepare.outputs.source_commit }}
+          ABI_MINOR: ${{ matrix.abi_minor }}
+          SDK_TAG: ${{ matrix.sdk_tag }}
+          BUILT_AT: ${{ needs.prepare.outputs.built_at }}
+          PLUGIN_ID: ${{ matrix.plugin_id }}
+        run: |
+          set -euo pipefail
+          BIN=$(python3 scripts/prebuilt.py find-binary \
+            --target-dir "$PWD/target" --triple "$TRIPLE" --crate "$CRATE")
+          python3 scripts/prebuilt.py package \
+            --root "$PWD" --member "$MEMBER" --target "$TRIPLE" \
+            --target-dir "$PWD/target" --binary "$BIN" \
+            --abi-minor "$ABI_MINOR" --sdk-tag "$SDK_TAG" \
+            --source-commit "$SOURCE_COMMIT" --built-at "$BUILT_AT" \
+            --out-dir "dist-${TRIPLE}" \
+            --meta-out "meta-${TRIPLE}/meta-${PLUGIN_ID}-${TRIPLE}.json"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: prebuilt-${{ matrix.plugin_id }}-${{ matrix.triple }}
+          path: |
+            dist-${{ matrix.triple }}/*
+            meta-${{ matrix.triple }}/*
+          if-no-files-found: error
+
+  release:
+    name: release ${{ needs.prepare.outputs.tag }}
+    needs: [prepare, build]
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: write
+      actions: read
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.prepare.outputs.tag }}
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+          merge-multiple: true
+      - name: Assemble combined prebuilt.json and verify archives
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          find artifacts -name '*.tar.gz' -exec cp {} dist/ \;
+          python3 scripts/prebuilt.py collect --input artifacts --out dist/prebuilt.json
+          for a in dist/*.tar.gz; do
+            python3 scripts/prebuilt.py verify-archive --archive "$a" >/dev/null
+          done
+          ls -lh dist
+          cat dist/prebuilt.json
+      - name: Dry run — nothing published
+        if: inputs.dry_run
+        shell: bash
+        run: |
+          echo "dry_run: assets staged, skipping the release publish:"
+          ls -lh dist
+      - uses: softprops/action-gh-release@v2
+        if: ${{ !inputs.dry_run }}
+        with:
+          tag_name: ${{ needs.prepare.outputs.tag }}
+          name: ${{ needs.prepare.outputs.tag }}
+          generate_release_notes: true
+          fail_on_unmatched_files: true
+          files: dist/*
