@@ -95,6 +95,18 @@ merges metadata fragments into one `prebuilt.json` with
 Per-plugin release checklist and verification commands are also in each plugin's
 `README.md`, `AGENTS.md`, and `docs/*.md`.
 
+Release a plugin from a clean, up-to-date `main`:
+
+```sh
+./release.sh <plugin> <major|minor|patch>
+```
+
+`<plugin>` is a member directory (for example `tarpi-git-sync`) or its plugin id/name.
+The script bumps `Cargo.toml`, `Cargo.lock`, `tarpi-plugin.toml`, the source `VERSION`
+constant and versioned docs, runs the plugin tests and release build, commits and
+creates the annotated `<member-dir>-v<version>` tag, pushes `main` and the tag, and
+waits for the GitHub Actions Release workflow to finish.
+
 ## Development
 
 Each plugin directory is an independent Cargo package:
