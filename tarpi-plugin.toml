@@ -7,4 +7,5 @@ paths = [
     "tarpi-tract-embed",
     "tarpi-onnx-embed",
     "tarpi-m2v-embed",
+    "tarpi-one-shot",
 ]

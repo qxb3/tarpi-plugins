@@ -2,8 +2,8 @@
 
 Official collection of native [tarpi](https://github.com/qxb3/tarpi) plugins. Each
 plugin lives in its own directory, builds as a `cdylib`, and pins a tarpi plugin SDK
-tag (`tarpi-git-sync`: `plugin-sdk-v1.1.0`; other plugins currently
-`plugin-sdk-v1.0.0`).
+tag (`tarpi-git-sync` and `tarpi-one-shot`: `plugin-sdk-v1.1.0`; other plugins
+currently `plugin-sdk-v1.0.0`).
 
 Plugins are native trusted code with your full user access: installing from source
 runs `cargo build` (including build scripts), installing prebuilt release archives
@@ -20,6 +20,7 @@ signatures. Only install plugins and release archives you trust.
 | tarpi-tract-embed | [`tarpi-tract-embed`](tarpi-tract-embed) | LocalOnnx embedding runtime: pure-Rust Tract | [USAGE](tarpi-tract-embed/docs/USAGE.md), [TESTING](tarpi-tract-embed/docs/TESTING.md) |
 | tarpi-onnx-embed | [`tarpi-onnx-embed`](tarpi-onnx-embed) | LocalOnnx embedding runtime: ONNX Runtime | [USAGE](tarpi-onnx-embed/docs/USAGE.md), [TESTING](tarpi-onnx-embed/docs/TESTING.md) |
 | tarpi-m2v-embed | [`tarpi-m2v-embed`](tarpi-m2v-embed) | LocalM2v embedding provider | [USAGE](tarpi-m2v-embed/docs/USAGE.md), [TESTING](tarpi-m2v-embed/docs/TESTING.md) |
+| tarpi-one-shot | [`tarpi-one-shot`](tarpi-one-shot) | `/one-shot` permanent chat lock (no editing, undo, regen, swipes or branches) | [USAGE](tarpi-one-shot/docs/USAGE.md), [TESTING](tarpi-one-shot/docs/TESTING.md) |
 
 ## Install
 
@@ -82,6 +83,7 @@ GNU):
 | tarpi-m2v-embed | `tarpi-m2v-embed-v<version>` | all 7 | No extra `lib/` assets; models are user-supplied. |
 | tarpi-tract-embed | `tarpi-tract-embed-v<version>` | all 7 | No extra `lib/` assets; models are user-supplied. |
 | tarpi-onnx-embed | `tarpi-onnx-embed-v<version>` | 2: `x86_64-unknown-linux-gnu`, `aarch64-unknown-linux-gnu` (Windows GNU and Android/ARMv7 omitted: pinned ONNX Runtime rc API does not build there; use source build) | `manifest.assets = ["*webgpu_dawn*"]` packages resolved `libwebgpu_dawn.so` under `lib/` on Linux x86_64; aarch64 resolves zero wildcard assets. |
+| tarpi-one-shot | `tarpi-one-shot-v<version>` | all 7 | No extra `lib/` assets. |
 
 Release workflow: `.github/workflows/release.yml` validates the tag against the member
 directory/manifest/Cargo version/SDK pin (`scripts/prebuilt.py validate-tag`), builds

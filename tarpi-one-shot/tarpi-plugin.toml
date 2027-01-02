@@ -1,0 +1,6 @@
+[plugin]
+id = "dev.qxb3.tarpi-one-shot"
+name = "Tarpi One Shot"
+version = "0.1.0"
+abi = 1
+description = "Permanent read-only lock for a chat: /one-shot."

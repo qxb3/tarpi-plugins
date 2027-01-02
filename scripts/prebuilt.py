@@ -99,6 +99,7 @@ SUPPORTED_TARGETS = {
     "tarpi-tool-call": ALL_TARGETS,
     "tarpi-m2v-embed": ALL_TARGETS,
     "tarpi-tract-embed": ALL_TARGETS,
+    "tarpi-one-shot": ALL_TARGETS,
     # ONNX Runtime prebuilt releases are available for Linux x86_64/aarch64;
     # other targets currently do not compile against the pinned ort rc API and
     # are intentionally omitted from prebuilt metadata (source builds remain).
