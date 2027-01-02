@@ -10,7 +10,7 @@ use std::path::PathBuf;
 use tarpi_plugin::*;
 
 const SETTINGS_KEY: &str = "locked_chats";
-const TAG: &str = "one-shot \u{b7} read-only";
+const TAG: &str = " \u{b7} one-shot";
 
 /// The chat commands refused while a chat is locked.
 fn blocked_command(command: &str) -> Option<&'static str> {
@@ -384,17 +384,9 @@ impl OneShot {
     }
 
     fn say(&mut self, api: &mut Api, message: impl Into<String>, error: bool) {
-        let message = message.into();
-        // The tag layer covers the left 20 columns of the status row; indent
-        // locked-chat status text so it stays readable to the right of it.
-        let message = if self.current_locked {
-            format!("{}{message}", " ".repeat(22))
-        } else {
-            message
-        };
         let _ = api.host_call(
             "ui.status",
-            json!({"message": message, "error": error}),
+            json!({"message": message.into(), "error": error}),
         );
     }
 
@@ -485,14 +477,10 @@ impl Plugin for OneShot {
         ] {
             api.register_hook(&format!("operation.{op}.before"), 0);
         }
-        api.register_layer(LayerRegistration {
-            id: "one-shot-tag".into(),
-            band: LayerBand::Hud,
-            z_index: 100,
-            anchor: Anchor::Status,
-            clip: None,
-            width: Some(Constraint::Fixed(20)),
-            height: Some(Constraint::Fixed(1)),
+        api.register_slot(SlotRegistration {
+            slot: "title.left".into(),
+            index: None,
+            priority: 0,
         });
         Ok(())
     }
@@ -621,15 +609,19 @@ impl Plugin for OneShot {
 
     fn surface(&mut self, _api: &mut Api, request: SurfaceRequest) -> PluginResult<SurfaceResponse> {
         let mut response = SurfaceResponse::default();
-        if request.surface == "layer:one-shot-tag" {
+        if request.surface == "slot:title.left" {
             self.message_rects = request.geometry.messages.values().copied().collect();
-            if request.action == "render" && self.current_locked {
-                response.ops.push(SurfaceOp::Text {
-                    x: request.rect.x,
-                    y: request.rect.y,
-                    text: TAG.to_string(),
-                    style: Self::style(),
-                });
+            if self.current_locked {
+                if request.action == "measure" {
+                    response.slot_size = TAG.chars().count() as u16;
+                } else if request.action == "render" {
+                    response.ops.push(SurfaceOp::Text {
+                        x: request.rect.x,
+                        y: request.rect.y,
+                        text: TAG.to_string(),
+                        style: Self::style(),
+                    });
+                }
             }
         }
         Ok(response)

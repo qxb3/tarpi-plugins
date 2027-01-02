@@ -18,8 +18,8 @@ Type `/one-shot` once. The status row warns that editing, undo, regenerate,
 swipes and branches will be lost for good. Type `/one-shot` again to confirm;
 any other submission cancels the confirmation.
 
-Once locked, a muted `one-shot · read-only` tag is drawn over the left end of the
-status row. Blocked actions show a status explaining what is turned off:
+Once locked, a muted `· one-shot` tag sits in the header after the chat name.
+Blocked actions show a status explaining what is turned off:
 `/undo` (`/u`), `/regen`, `/swipe`, `/continue` (`/c`), `/deletebranch` (`/db`),
 `/summarize` (`/summ`), `/new-greeting` (`/ng`), `/del-greeting` (`/dg`), plus
 the matching key shortcuts (configured `keybinds:` are read from `config.yaml`).
