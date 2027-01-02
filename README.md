@@ -45,7 +45,7 @@ tarpi plugin add qxb3/tarpi-plugins --prebuilt
 tarpi plugin add qxb3/tarpi-plugins --all --prebuilt --quiet
 tarpi plugin add qxb3/tarpi-plugins:tarpi-git-sync --prebuilt
 # Offline local archive (no clone or network):
-tarpi plugin add ./tarpi-git-sync-0.4.0-x86_64-unknown-linux-gnu.tar.gz --prebuilt
+tarpi plugin add ./tarpi-git-sync-0.4.1-x86_64-unknown-linux-gnu.tar.gz --prebuilt
 ```
 
 Show installed plugins (including `ORIGIN`/`TARGET`) and manage individual group
@@ -66,7 +66,7 @@ For full URLs and local paths, append the member path with `#`, for example
 ## Prebuilt releases
 
 Each grouped member has its own release tag `<member-dir>-v<version>` (for example
-`tarpi-git-sync-v0.4.0`). A release contains deterministic per-target `.tar.gz` archives
+`tarpi-git-sync-v0.4.1`). A release contains deterministic per-target `.tar.gz` archives
 (`plugin.<ext>`, resolved `lib/...` assets, `manifest.json`, `build.json`) plus one
 combined `prebuilt.json` metadata asset. Source builds remain the default; only
 `--prebuilt` (or an offline `.tar.gz --prebuilt`) uses these assets, and unsupported

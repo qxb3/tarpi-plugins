@@ -36,7 +36,7 @@ completion events.
 | `serve` / `connect --use server` | built into tarpi, works with `--disable-plugins` |
 
 Repo: https://github.com/qxb3/tarpi-plugins/tree/main/tarpi-git-sync  
-Provider id: `git` (version 0.4.0)
+Provider id: `git` (version 0.4.1)
 
 Existing `.item-settings` scope names are preserved. New plugin category names
 `x.<plugin-id>.<category>` are additive; old peers ignore unknown names validly. Use
@@ -44,7 +44,7 @@ Existing `.item-settings` scope names are preserved. New plugin category names
 
 ## Prebuilt releases
 
-- Release tag: `tarpi-git-sync-v<version>` — Prebuilt release tag is `tarpi-git-sync-v<version>` (current `tarpi-git-sync-v0.4.0`).
+- Release tag: `tarpi-git-sync-v<version>` — Prebuilt release tag is `tarpi-git-sync-v<version>` (current `tarpi-git-sync-v0.4.1`).
 - Supported prebuilt targets: `x86_64-unknown-linux-gnu`, `aarch64-unknown-linux-gnu`, `armv7-unknown-linux-gnueabihf`, `x86_64-pc-windows-gnu`, `aarch64-linux-android`, `armv7-linux-androideabi`, `x86_64-linux-android`.
 - Assets: No extra `lib/` assets are declared; the plugin invokes the system `git` CLI at runtime.
 - Install from the GitHub Release (no cargo/rustc; source build stays the default, no
@@ -55,7 +55,7 @@ Existing `.item-settings` scope names are preserved. New plugin category names
   ```
 - Offline archive install (no clone/network):
   ```sh
-  tarpi plugin add ./tarpi-git-sync-0.4.0-<target-triple>.tar.gz --prebuilt
+  tarpi plugin add ./tarpi-git-sync-0.4.1-<target-triple>.tar.gz --prebuilt
   tarpi plugin list --json   # verify origin=prebuilt, target, release_tag, archive sha256, offline
   ```
 - The release publishes one combined `prebuilt.json` (schema 1) describing plugin

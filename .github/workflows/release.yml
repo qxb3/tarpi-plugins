@@ -5,7 +5,7 @@ name: Release
 # target archives on a GitHub Release.
 #
 # Release tags:
-#   grouped repository member: <member-dir>-v<version>   (e.g. tarpi-git-sync-v0.4.0)
+#   grouped repository member: <member-dir>-v<version>   (e.g. tarpi-git-sync-v0.4.1)
 #   single-plugin repository:  v<version>
 #
 # The workflow can also be dispatched manually with an existing tag. Tick
@@ -17,7 +17,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Existing release tag, e.g. tarpi-git-sync-v0.4.0"
+        description: "Existing release tag, e.g. tarpi-git-sync-v0.4.1"
         required: true
         type: string
       dry_run:
