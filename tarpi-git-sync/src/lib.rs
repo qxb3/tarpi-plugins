@@ -167,6 +167,45 @@ fn paths_map(v: &Value) -> HashMap<String, String> {
         .unwrap_or_default()
 }
 
+#[cfg(unix)]
+extern "C" {
+    fn kill(pid: i32, sig: i32) -> i32;
+}
+
+fn stop_child(child: &mut std::process::Child) {
+    #[cfg(unix)]
+    {
+        let pid = child.id() as i32;
+        unsafe {
+            kill(-pid, 15);
+            kill(pid, 15);
+        }
+        let deadline = Instant::now() + Duration::from_millis(300);
+        let mut exited = false;
+        while Instant::now() < deadline {
+            match child.try_wait() {
+                Ok(Some(_)) => {
+                    exited = true;
+                    break;
+                }
+                Ok(None) => std::thread::sleep(Duration::from_millis(5)),
+                Err(_) => break,
+            }
+        }
+        unsafe {
+            kill(-pid, 9);
+        }
+        if !exited {
+            let _ = child.kill();
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = child.kill();
+    }
+    let _ = child.wait();
+}
+
 fn run_git(
     args: &[&str],
     cwd: Option<&Path>,
@@ -179,7 +218,29 @@ fn run_git(
         .stdin(if stdin.is_some() { Stdio::piped() } else { Stdio::null() })
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
-        .env("GIT_TERMINAL_PROMPT", "0");
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .env("LC_ALL", "C");
+    // Parent Git environment variables (git hooks, IDE terminals, tests)
+    // would hijack the private bare cache or its object store.
+    for key in [
+        "GIT_DIR",
+        "GIT_WORK_TREE",
+        "GIT_INDEX_FILE",
+        "GIT_OBJECT_DIRECTORY",
+        "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+        "GIT_COMMON_DIR",
+        "GIT_NAMESPACE",
+        "GIT_PREFIX",
+        "GIT_CONFIG_PARAMETERS",
+        "GIT_CONFIG_COUNT",
+    ] {
+        cmd.env_remove(key);
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        cmd.process_group(0);
+    }
     if let Some(c) = cwd {
         cmd.current_dir(c);
     }
@@ -234,11 +295,10 @@ fn run_git(
             Ok(Some(status)) => break status,
             Ok(None) => {
                 if start.elapsed() > timeout {
-                    let _ = child.kill();
-                    let _ = child.wait();
+                    stop_child(&mut child);
                     // Reader/writer threads own the pipe ends and exit when
-                    // the killed process closes them; do not block the caller
-                    // on a descendant that might still hold them open.
+                    // the child tree closes them; do not block the caller on
+                    // a descendant that might still hold them open.
                     return Err(format!(
                         "git {} timed out after {}s",
                         args.join(" "),
@@ -248,7 +308,10 @@ fn run_git(
                 std::thread::sleep(Duration::from_micros(poll_us));
                 poll_us = (poll_us * 2).min(1_000);
             }
-            Err(e) => return Err(format!("git wait failed: {e}")),
+            Err(e) => {
+                stop_child(&mut child);
+                return Err(format!("git wait failed: {e}"));
+            }
         }
     };
     let stdout = out_reader.join().unwrap_or_default();
@@ -313,7 +376,10 @@ fn item_of_path(path: &str) -> Option<String> {
     let item = match path {
         "api.yaml" => "api",
         "formatting.yaml" => "formatting",
-        "system-prompt.jsonl" | "vector-memory.yaml" | "embeddings.yaml" => "system",
+        "system-prompt.jsonl"
+        | "vector-memory.yaml"
+        | "embeddings.yaml"
+        | "summarize-prompt.yaml" => "system",
         "config.yaml" => "config",
         "command_history" => "command_hist",
         p if p.starts_with("presets/") => "preset",
@@ -347,6 +413,13 @@ fn valid_path(p: &str) -> bool {
     let last = parts.last().copied().unwrap_or("");
     if last.ends_with(".tmp") || last.ends_with(".tmp-sync") || last.contains(".conflict-") {
         return false;
+    }
+    if let Some(name) = p.strip_prefix("presets/") {
+        // Preset files only: `presets/active` is per-machine and never
+        // synced, and presets do not nest.
+        if name.contains('/') || name == "active" || !name.ends_with(".json") {
+            return false;
+        }
     }
     item_of_path(p).is_some()
 }
@@ -760,6 +833,38 @@ impl GitSession {
         Ok(())
     }
 
+    /// Remove leftovers a killed/timed-out git child can leave in the private
+    /// bare repo: stale `.lock` files (which otherwise make every later
+    /// fetch/ref update fail with "File exists" forever) and temporary pack
+    /// files. Called under the host sync round lock.
+    fn clean_stale_git_state(&self) {
+        fn remove_locks(dir: &Path, depth: usize) {
+            if depth > 8 {
+                return;
+            }
+            let Ok(rd) = std::fs::read_dir(dir) else {
+                return;
+            };
+            for e in rd.flatten() {
+                let path = e.path();
+                let Ok(ft) = e.file_type() else { continue };
+                if ft.is_dir() {
+                    remove_locks(&path, depth + 1);
+                } else if ft.is_file() && e.file_name().to_string_lossy().ends_with(".lock") {
+                    let _ = std::fs::remove_file(&path);
+                }
+            }
+        }
+        remove_locks(&self.repo, 0);
+        if let Ok(rd) = std::fs::read_dir(self.repo.join("objects").join("pack")) {
+            for e in rd.flatten() {
+                if e.file_name().to_string_lossy().starts_with("tmp_") {
+                    let _ = std::fs::remove_file(e.path());
+                }
+            }
+        }
+    }
+
     fn blob_cache_path(&self) -> PathBuf {
         self.cache_dir.join("blob-hashes")
     }
@@ -1145,6 +1250,8 @@ impl GitSession {
         let mut args: Vec<String> = vec![
             "--git-dir".into(),
             repo.clone(),
+            "-c".into(),
+            "core.quotePath=false".into(),
             "log".into(),
             "--format=@%ct".into(),
             "--name-only".into(),
@@ -1202,6 +1309,7 @@ impl GitSession {
     }
 
     fn head(&mut self) -> Result<Value, String> {
+        self.clean_stale_git_state();
         let Some(remote_oid) = self.ls_remote_head()? else {
             self.last_oids.clear();
             self.last_mtimes.clear();
@@ -1703,6 +1811,7 @@ impl GitSession {
         puts: &[(String, Vec<u8>)],
         deletes: &[String],
     ) -> Result<Value, String> {
+        self.clean_stale_git_state();
         if puts.is_empty() && deletes.is_empty() {
             let current = self.ls_remote_head()?.unwrap_or_default();
             if current != expected_revision {
@@ -1720,6 +1829,7 @@ impl GitSession {
     }
 
     fn set_scope(&mut self, scope: &[String]) -> Result<Value, String> {
+        self.clean_stale_git_state();
         let mut names: Vec<String> = scope.to_vec();
         names.sort();
         names.dedup();
@@ -1760,39 +1870,64 @@ impl GitPlugin {
     }
 
     fn auth_env(cfg: &GitConfig, cache_dir: &Path) -> Result<(Vec<(String, String)>, Option<PathBuf>), String> {
-        let mut env = Vec::new();
+        let mut env: Vec<(String, String)> = vec![("GIT_TERMINAL_PROMPT".into(), "0".into())];
         let mut askpass = None;
         match cfg.auth.as_str() {
             "ssh" => {
-                env.push(("GIT_SSH_COMMAND".into(), "ssh -o BatchMode=yes".into()));
+                if std::env::var_os("GIT_SSH_COMMAND").is_none() {
+                    env.push(("GIT_SSH_COMMAND".into(), "ssh -o BatchMode=yes".into()));
+                }
             }
             "token" => {
                 let var = cfg.token_env.clone().unwrap_or_else(|| "TARPI_GIT_TOKEN".into());
-                if std::env::var(&var).is_err() {
-                    return Err(format!(
-                        "sync.git.auth: token environment variable `{var}` is not set"
-                    ));
+                match std::env::var(&var) {
+                    Ok(v) if !v.is_empty() => {}
+                    _ => {
+                        return Err(format!(
+                            "sync.git.auth: token environment variable `{var}` is not set"
+                        ))
+                    }
                 }
                 std::fs::create_dir_all(cache_dir).ok();
                 let script = cache_dir.join("askpass.sh");
-                let body = format!("#!/bin/sh\nprintf '%s\\n' \"${var}\"\n");
-                std::fs::write(&script, body)
-                    .map_err(|e| format!("writing git askpass helper: {e}"))?;
+                let body = format!(
+                    "#!/bin/sh\ncase \"$1\" in\n  *sername*|*SSH*) printf '%s\\n' \"${{TARPI_GIT_USERNAME:-x-access-token}}\" ;;\n  *) printf '%s\\n' \"${{{var}}}\" ;;\nesac\n"
+                );
+                if std::fs::read_to_string(&script).ok().as_deref() != Some(body.as_str()) {
+                    std::fs::write(&script, &body)
+                        .map_err(|e| format!("writing git askpass helper: {e}"))?;
+                }
                 #[cfg(unix)]
                 {
                     use std::os::unix::fs::PermissionsExt;
                     let _ = std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700));
                 }
-                let script_str = script.to_string_lossy().to_string();
+                let script_str = if cfg!(windows) {
+                    script.to_string_lossy().replace('\\', "/")
+                } else {
+                    script.to_string_lossy().to_string()
+                };
                 env.push(("GIT_ASKPASS".into(), script_str));
                 env.push(("GIT_ASKPASS_REQUIRE".into(), "force".into()));
                 env.push(("GIT_TERMINAL_PROMPT".into(), "0".into()));
                 askpass = Some(script);
             }
-            "helper" => {
-                env.push(("GIT_TERMINAL_PROMPT".into(), "0".into()));
-            }
+            "helper" | "auto" => {}
             _ => {}
+        }
+        // Use environment-provided config so every git invocation disables
+        // repository hooks and (for token auth) resets ambient credential
+        // helpers that could override the askpass token.
+        let no_hooks = cache_dir.join("hooks-disabled");
+        let mut pairs: Vec<(&str, String)> = Vec::new();
+        if cfg.auth == "token" {
+            pairs.push(("credential.helper", String::new()));
+        }
+        pairs.push(("core.hooksPath", no_hooks.to_string_lossy().to_string()));
+        env.push(("GIT_CONFIG_COUNT".into(), pairs.len().to_string()));
+        for (i, (k, v)) in pairs.iter().enumerate() {
+            env.push((format!("GIT_CONFIG_KEY_{i}"), (*k).to_string()));
+            env.push((format!("GIT_CONFIG_VALUE_{i}"), v.clone()));
         }
         Ok((env, askpass))
     }
@@ -1846,14 +1981,20 @@ impl Plugin for GitPlugin {
                 let cfg = parse_config(&config)?;
                 let purpose = input.get("purpose").and_then(|v| v.as_str()).unwrap_or("");
                 let paths = paths_map(&input);
+                let identity = format!(
+                    "git-{}",
+                    fnv_hex(
+                        format!(
+                            "{}\n{}\n{}",
+                            cfg.remote.trim(),
+                            cfg.branch,
+                            cfg.path.as_deref().unwrap_or("")
+                        )
+                        .as_bytes()
+                    )
+                );
                 let workspace_key = if purpose == "connect" {
-                    let id = format!(
-                        "{}\n{}\n{}",
-                        cfg.remote.trim(),
-                        cfg.branch,
-                        cfg.path.as_deref().unwrap_or("")
-                    );
-                    format!("git-{}", fnv_hex(id.as_bytes()))
+                    identity.clone()
                 } else if let Some(data_root) = paths.get("data_root") {
                     let local = paths.get("local").cloned().unwrap_or_default();
                     let root = PathBuf::from(data_root);
@@ -1867,6 +2008,7 @@ impl Plugin for GitPlugin {
                 };
                 Ok(json!({
                     "workspace_key": workspace_key,
+                    "identity": identity,
                     "warnings": if cfg.clean_api_keys { Vec::<String>::new() } else { vec!["sync.git.clean_api_keys is false: raw API keys in api.yaml/embeddings.yaml are synced into the repository".to_string()] },
                     "writable_scope": null
                 }))
@@ -2129,6 +2271,26 @@ mod tests {
         let bad = json!({"remote": "https://example.invalid/r.git", "auth": "token", "token_env": "TARPI_TEST_MISSING_TOKEN_XYZ"});
         let err = p.worker(&mut a, "sync.open", json!({"config": bad, "paths": {"local": local, "data_root": data}, "workspace_key": "git-x"})).unwrap_err();
         assert!(err.contains("TARPI_TEST_MISSING_TOKEN_XYZ"), "{err}");
+        // Provider identity changes with remote, branch or path so the host
+        // can discard a base that belongs to a different repository.
+        let prep_a = p
+            .worker(
+                &mut a,
+                "sync.prepare",
+                json!({"config": {"remote": "file:///a.git", "branch": "main", "path": "one"},
+                       "paths": {"local": local, "data_root": local}, "purpose": "sync"}),
+            )
+            .unwrap();
+        let prep_b = p
+            .worker(
+                &mut a,
+                "sync.prepare",
+                json!({"config": {"remote": "file:///a.git", "branch": "dev", "path": "one"},
+                       "paths": {"local": local, "data_root": local}, "purpose": "sync"}),
+            )
+            .unwrap();
+        assert!(prep_a["identity"].as_str().unwrap().starts_with("git-"));
+        assert_ne!(prep_a["identity"], prep_b["identity"]);
         // Auth/remote mismatches rejected by config parsing.
         assert!(parse_config(&json!({"remote":"https://x/y","auth":"ssh"})).is_err());
         assert!(parse_config(&json!({"remote":"git@x:y","auth":"token"})).is_err());
@@ -2150,7 +2312,13 @@ mod tests {
         assert!(parse_config(&json!({"remote": "https://example.com/r.git", "auth": "token", "token_env": "OK_ENV"})).is_ok());
         assert_eq!(item_of_path("chats/A/A01.jsonl").as_deref(), Some("chat"));
         assert_eq!(item_of_path("plugins/dev.x/sync/data/a.json").as_deref(), Some("x.dev.x.data"));
+        assert_eq!(item_of_path("summarize-prompt.yaml").as_deref(), Some("system"));
         assert!(valid_path("api.yaml"));
+        assert!(valid_path("summarize-prompt.yaml"));
+        assert!(valid_path("presets/voyage.json"));
+        assert!(!valid_path("presets/active"));
+        assert!(!valid_path("presets/sub/voyage.json"));
+        assert!(!valid_path("presets/notes.txt"));
         assert!(!valid_path("../x"));
         assert_eq!(fnv_hex(b""), "cbf29ce484222325");
     }
@@ -2619,7 +2787,7 @@ mod tests {
         let mut a = api();
         let (token, _local, _data) = open_git_session(&mut p, &mut a, &base, &remote, 0);
         let rev0 = p
-            .worker(&mut a, "sync.set_scope", json!({"session_token": token, "scope": ["api", "formatting"]}))
+            .worker(&mut a, "sync.set_scope", json!({"session_token": token, "scope": ["api", "formatting", "preset"]}))
             .unwrap();
         assert!(rev0["ok"].as_bool().unwrap_or(false), "{rev0}");
         let head = p.worker(&mut a, "sync.head", json!({"session_token": token})).unwrap();
@@ -2635,13 +2803,35 @@ mod tests {
             .as_u64()
             .unwrap();
         std::thread::sleep(std::time::Duration::from_millis(1100));
-        commit_file(&mut p, &mut a, &token, &rev, "formatting.yaml", b"user: hi\n".to_vec());
+        let rev = commit_file(&mut p, &mut a, &token, &rev, "formatting.yaml", b"user: hi\n".to_vec());
+        std::thread::sleep(std::time::Duration::from_millis(1100));
+        let rev = commit_file(
+            &mut p,
+            &mut a,
+            &token,
+            &rev,
+            "presets/中文.json",
+            b"{\"name\":\"cn\"}\n".to_vec(),
+        );
         let second = p.worker(&mut a, "sync.head", json!({"session_token": token})).unwrap();
         let entries = second["entries"].as_array().unwrap();
         let api_mtime = entries.iter().find(|e| e["path"] == "api.yaml").unwrap()["mtime"].as_u64().unwrap();
         let fmt_mtime = entries.iter().find(|e| e["path"] == "formatting.yaml").unwrap()["mtime"].as_u64().unwrap();
+        let cn_mtime = entries.iter().find(|e| e["path"] == "presets/中文.json").unwrap()["mtime"].as_u64().unwrap();
         assert_eq!(api_mtime, first_mtime, "unchanged file keeps its path commit time");
         assert!(fmt_mtime > api_mtime, "newly changed file gets the newer commit time: {api_mtime} vs {fmt_mtime}");
+        assert!(cn_mtime > fmt_mtime, "non-ASCII path gets its own path commit time: {fmt_mtime} vs {cn_mtime}");
+        // A stale .lock left by a killed git child is cleaned before the next
+        // head instead of breaking every later fetch/ref update.
+        let stale = base.join("data").join("remote");
+        let _ = stale;
+        let session = p.sessions.get(&token).unwrap();
+        let lock = session.repo.join("refs").join("tarpi").join("remote.lock");
+        std::fs::create_dir_all(lock.parent().unwrap()).unwrap();
+        std::fs::write(&lock, b"stale").unwrap();
+        let head_again = p.worker(&mut a, "sync.head", json!({"session_token": token})).unwrap();
+        assert_eq!(head_again["revision"], rev);
+        assert!(!lock.exists(), "stale git lock is removed before head");
         p.worker(&mut a, "sync.close", json!({"session_token": token})).unwrap();
         let _ = std::fs::remove_dir_all(&base);
     }
